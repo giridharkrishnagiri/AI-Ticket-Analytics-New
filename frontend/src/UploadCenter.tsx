@@ -2,6 +2,12 @@ import { useCallback, useEffect, useState } from "react";
 
 import type { ProjectOption } from "./api/projects";
 import {
+  getInventorySummary,
+  uploadCmdb,
+  type CmdbLoadResponse,
+  type InventorySummary,
+} from "./api/inventory";
+import {
   archiveBatch,
   createUpload,
   deleteBatch,
@@ -72,6 +78,29 @@ function UploadCenter() {
   const [availableSheets, setAvailableSheets] = useState<string[]>([]);
   const [selectedSheet, setSelectedSheet] = useState<string>("");
   const [isLoadingSheets, setIsLoadingSheets] = useState(false);
+
+  // CMDB / Application Inventory state
+  const [cmdbFile, setCmdbFile] = useState<File | null>(null);
+  const [cmdbFileKey, setCmdbFileKey] = useState(0);
+  const [isCmdbUploading, setIsCmdbUploading] = useState(false);
+  const [cmdbResult, setCmdbResult] = useState<CmdbLoadResponse | null>(null);
+  const [inventorySummary, setInventorySummary] = useState<InventorySummary | null>(null);
+
+  const refreshInventorySummary = useCallback(async () => {
+    if (!projectId.trim()) {
+      setInventorySummary(null);
+      return;
+    }
+    try {
+      setInventorySummary(await getInventorySummary(projectId.trim()));
+    } catch {
+      // non-critical — summary panel just stays empty
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    void refreshInventorySummary();
+  }, [refreshInventorySummary]);
 
   const refreshBatches = useCallback(async () => {
     if (!projectId.trim()) {
@@ -205,6 +234,43 @@ function UploadCenter() {
       setError(requestError instanceof Error ? requestError.message : "Ingestion failed");
     } finally {
       setIsIngesting(false);
+    }
+  }
+
+  async function handleCmdbUpload() {
+    setError(null);
+    setMessage(null);
+    if (!projectId.trim()) {
+      setError("Select a customer / project first.");
+      return;
+    }
+    if (!cmdbFile) {
+      setError("Select an xlsx file to upload.");
+      return;
+    }
+    const formData = new FormData();
+    formData.append("project_id", projectId.trim());
+    formData.append("file", cmdbFile);
+
+    setIsCmdbUploading(true);
+    setCmdbResult(null);
+    try {
+      const result = await uploadCmdb(formData);
+      setCmdbResult(result);
+      setCmdbFile(null);
+      setCmdbFileKey((k) => k + 1);
+      await refreshInventorySummary();
+      setMessage(
+        `CMDB loaded: ${result.ci_rows_loaded.toLocaleString()} CIs, ` +
+          `${result.groups_loaded.toLocaleString()} groups ` +
+          `(${result.groups_in_scope.toLocaleString()} in-scope). ` +
+          `${result.tickets_enriched.toLocaleString()} tickets enriched, ` +
+          `${result.tickets_in_scope.toLocaleString()} now in scope.`
+      );
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "CMDB upload failed");
+    } finally {
+      setIsCmdbUploading(false);
     }
   }
 
@@ -362,6 +428,104 @@ function UploadCenter() {
           {message ? <p className="success-text">{message}</p> : null}
           {error ? <p className="error-text">{error}</p> : null}
         </div>
+      </div>
+
+      <div className="panel">
+        <div className="panel-heading">
+          <div>
+            <p className="label">CMDB / App Inventory</p>
+            <h2>Application Inventory &amp; Scope</h2>
+          </div>
+        </div>
+
+        {inventorySummary && inventorySummary.total_ci > 0 ? (
+          <div className="summary-block">
+            <div className="summary-grid">
+              <div className="info-card">
+                <p className="label">CIs Loaded</p>
+                <strong>{inventorySummary.total_ci.toLocaleString()}</strong>
+              </div>
+              <div className="info-card">
+                <p className="label">In-Scope Groups</p>
+                <strong>{inventorySummary.in_scope_groups.toLocaleString()}</strong>
+              </div>
+              <div className="info-card">
+                <p className="label">Out-of-Scope Groups</p>
+                <strong>{inventorySummary.out_of_scope_groups.toLocaleString()}</strong>
+              </div>
+              <div className="info-card">
+                <p className="label">Tickets Enriched</p>
+                <strong>{inventorySummary.tickets_enriched.toLocaleString()}</strong>
+              </div>
+              <div className="info-card">
+                <p className="label">In-Scope Tickets</p>
+                <strong>{inventorySummary.tickets_in_scope.toLocaleString()}</strong>
+              </div>
+              <div className="info-card">
+                <p className="label">Out-of-Scope Tickets</p>
+                <strong>{inventorySummary.tickets_out_of_scope.toLocaleString()}</strong>
+              </div>
+            </div>
+          </div>
+        ) : null}
+
+        <div className="form-grid">
+          <label className="field">
+            <span>CMDB / App Inventory File (.xlsx)</span>
+            <input
+              key={cmdbFileKey}
+              type="file"
+              accept=".xlsx"
+              onChange={(e) => setCmdbFile(e.target.files?.[0] ?? null)}
+            />
+            <span className="helper-text">
+              Two-row header format: row 1 = column numbers, row 2 = column names.
+              Sheet "CMDB CI Dump" will be used automatically.
+            </span>
+          </label>
+        </div>
+
+        <div className="action-row">
+          <button
+            className="primary-button"
+            type="button"
+            onClick={() => void handleCmdbUpload()}
+            disabled={isCmdbUploading || !cmdbFile || !projectId.trim()}
+          >
+            {isCmdbUploading ? "Processing…" : "Upload & Process CMDB"}
+          </button>
+        </div>
+
+        {cmdbResult ? (
+          <div className="summary-block">
+            <div className="summary-grid">
+              <div className="info-card">
+                <p className="label">CIs Loaded</p>
+                <strong>{cmdbResult.ci_rows_loaded.toLocaleString()}</strong>
+              </div>
+              <div className="info-card">
+                <p className="label">CIs Skipped (blank)</p>
+                <strong>{cmdbResult.ci_rows_skipped_blank.toLocaleString()}</strong>
+              </div>
+              <div className="info-card">
+                <p className="label">Groups</p>
+                <strong>{cmdbResult.groups_loaded.toLocaleString()}</strong>
+              </div>
+              <div className="info-card">
+                <p className="label">In-Scope Groups</p>
+                <strong>{cmdbResult.groups_in_scope.toLocaleString()}</strong>
+              </div>
+              <div className="info-card">
+                <p className="label">Tickets Enriched</p>
+                <strong>{cmdbResult.tickets_enriched.toLocaleString()}</strong>
+              </div>
+              <div className="info-card">
+                <p className="label">In-Scope Tickets</p>
+                <strong>{cmdbResult.tickets_in_scope.toLocaleString()}</strong>
+              </div>
+            </div>
+          </div>
+        ) : null}
       </div>
 
       <div className="panel">
