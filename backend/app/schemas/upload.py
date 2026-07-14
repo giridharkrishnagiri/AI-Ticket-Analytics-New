@@ -53,3 +53,81 @@ class UploadBatchResponse(BaseModel):
 class UploadCreateResponse(BaseModel):
     batch: UploadBatchResponse
     files: list[UploadedFileResponse]
+
+
+class IngestionJobResponse(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    upload_batch_id: UUID
+    uploaded_file_id: UUID | None
+    job_type: str
+    status: str
+    rows_total: int
+    rows_processed: int
+    started_at: datetime | None
+    completed_at: datetime | None
+    error_message: str | None
+    created_at: datetime
+    updated_at: datetime
+
+
+class BatchIngestResponse(BaseModel):
+    upload_batch_id: UUID
+    jobs: list[IngestionJobResponse]
+
+
+class RawRowPreviewItem(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID
+    upload_batch_id: UUID
+    uploaded_file_id: UUID
+    ticket_type: str
+    row_number: int
+    source_filename: str | None
+    raw_ticket_number: str | None
+    raw_data: dict[str, object]
+    row_hash: str | None
+    created_at: datetime
+
+
+class RawRowsPreviewResponse(BaseModel):
+    upload_batch_id: UUID
+    limit: int
+    rows: list[RawRowPreviewItem]
+    message: str | None = None
+
+
+class RowsByUploadedFileResponse(BaseModel):
+    uploaded_file_id: UUID
+    original_filename: str
+    saved_filename: str | None
+    row_count: int
+
+
+class ValidationSummaryResponse(BaseModel):
+    upload_batch_id: UUID
+    total_raw_rows: int
+    missing_ticket_id_count: int
+    missing_created_date_count: int
+    duplicate_ticket_id_count: int
+    duplicate_ticket_ids: dict[str, int]
+    exact_duplicate_row_count: int
+    detected_source_columns: list[str]
+    rows_by_uploaded_file: list[RowsByUploadedFileResponse]
+    message: str | None = None
+
+
+class IntegrityCheckResponse(BaseModel):
+    key: str
+    label: str
+    status: str
+    value: int
+    detail: str
+
+
+class IntegrityReportResponse(BaseModel):
+    upload_batch_id: UUID
+    overall_status: str
+    checks: list[IntegrityCheckResponse]

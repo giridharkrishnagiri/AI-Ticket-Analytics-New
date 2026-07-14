@@ -9,12 +9,27 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
-from app.models import Project, TicketRawRow, UploadBatch, UploadedFile
+from app.models import IngestionJob, Project, TicketRawRow, UploadBatch, UploadedFile
 from app.schemas.upload import (
+    BatchIngestResponse,
+    IngestionJobResponse,
+    IntegrityReportResponse,
+    RawRowPreviewItem,
+    RawRowsPreviewResponse,
+    RowsByUploadedFileResponse,
     UploadBatchResponse,
     UploadCreateResponse,
     UploadedFileResponse,
+    ValidationSummaryResponse,
 )
+from app.services.ingestion import (
+    IngestionError,
+    IngestionJobAlreadyRunningError,
+    build_validation_summary,
+    ingest_upload_batch,
+    ingest_uploaded_file,
+)
+from app.services.integrity import build_integrity_report
 from app.services.upload_lifecycle import (
     BATCH_STATUS_ARCHIVED,
     BATCH_STATUS_DELETED,
@@ -295,3 +310,127 @@ def archive_batch(
     db.commit()
     db.refresh(batch)
     return _build_batch_response(db, batch)
+
+
+@router.post("/files/{uploaded_file_id}/ingest", response_model=IngestionJobResponse)
+def ingest_file(
+    db: DbSession,
+    uploaded_file_id: UUID,
+) -> IngestionJobResponse:
+    try:
+        job = ingest_uploaded_file(db, uploaded_file_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except IngestionJobAlreadyRunningError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except IngestionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return IngestionJobResponse.model_validate(job)
+
+
+@router.post("/batches/{upload_batch_id}/ingest", response_model=BatchIngestResponse)
+def ingest_batch(
+    db: DbSession,
+    upload_batch_id: UUID,
+) -> BatchIngestResponse:
+    _get_batch_or_404(db, upload_batch_id)
+    try:
+        jobs = ingest_upload_batch(db, upload_batch_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except IngestionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return BatchIngestResponse(
+        upload_batch_id=upload_batch_id,
+        jobs=[IngestionJobResponse.model_validate(job) for job in jobs],
+    )
+
+
+@router.get("/ingestion-jobs/{ingestion_job_id}", response_model=IngestionJobResponse)
+def get_ingestion_job(
+    db: DbSession,
+    ingestion_job_id: UUID,
+) -> IngestionJobResponse:
+    job = db.get(IngestionJob, ingestion_job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Ingestion job was not found.")
+    return IngestionJobResponse.model_validate(job)
+
+
+@router.get(
+    "/batches/{upload_batch_id}/raw-rows/preview",
+    response_model=RawRowsPreviewResponse,
+)
+def preview_raw_rows(
+    db: DbSession,
+    upload_batch_id: UUID,
+    limit: Annotated[int, Query(ge=1, le=100)] = 5,
+) -> RawRowsPreviewResponse:
+    _get_batch_or_404(db, upload_batch_id)
+    rows = db.scalars(
+        select(TicketRawRow)
+        .where(TicketRawRow.upload_batch_id == upload_batch_id)
+        .order_by(TicketRawRow.uploaded_file_id.asc(), TicketRawRow.row_number.asc())
+        .limit(limit)
+    ).all()
+    return RawRowsPreviewResponse(
+        upload_batch_id=upload_batch_id,
+        limit=limit,
+        rows=[RawRowPreviewItem.model_validate(row) for row in rows],
+        message=None if rows else "No raw rows found. Ingest files first.",
+    )
+
+
+@router.get(
+    "/batches/{upload_batch_id}/validation-summary",
+    response_model=ValidationSummaryResponse,
+)
+def get_validation_summary(
+    db: DbSession,
+    upload_batch_id: UUID,
+) -> ValidationSummaryResponse:
+    try:
+        summary = build_validation_summary(db, upload_batch_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return ValidationSummaryResponse(
+        upload_batch_id=summary.upload_batch_id,
+        total_raw_rows=summary.total_raw_rows,
+        missing_ticket_id_count=summary.missing_ticket_id_count,
+        missing_created_date_count=summary.missing_created_date_count,
+        duplicate_ticket_id_count=summary.duplicate_ticket_id_count,
+        duplicate_ticket_ids=summary.duplicate_ticket_ids,
+        exact_duplicate_row_count=summary.exact_duplicate_row_count,
+        detected_source_columns=summary.detected_source_columns,
+        rows_by_uploaded_file=[
+            RowsByUploadedFileResponse(
+                uploaded_file_id=item.uploaded_file_id,
+                original_filename=item.original_filename,
+                saved_filename=item.saved_filename,
+                row_count=item.row_count,
+            )
+            for item in summary.rows_by_uploaded_file
+        ],
+        message=summary.message,
+    )
+
+
+@router.get(
+    "/batches/{upload_batch_id}/integrity-report",
+    response_model=IntegrityReportResponse,
+)
+def get_integrity_report(
+    db: DbSession,
+    upload_batch_id: UUID,
+) -> IntegrityReportResponse:
+    try:
+        report = build_integrity_report(db, upload_batch_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    return IntegrityReportResponse.model_validate(
+        {
+            "upload_batch_id": report.upload_batch_id,
+            "overall_status": report.overall_status,
+            "checks": [check.__dict__ for check in report.checks],
+        }
+    )

@@ -7,11 +7,28 @@ flag (shown as Yes/No), and scope is driven by an editable, per-assignment-group
 
 This repository is built in MVP increments:
 
-- **MVP1 (current): database foundation, Upload Center, system health check.**
-- MVP2: file upload + ingestion + integrity checks with SQL verification.
-- MVP3: Overview + Applications dashboards (live + offline).
+- **MVP1 (done): database foundation, Upload Center, system health check.**
+- **MVP2 (done): file ingestion into `ticket_raw_rows` + data-integrity checks with SQL verification.**
+- MVP3: CMDB/Application Inventory + assignment-group scope + V3 normalization, then Overview + Applications dashboards (live + offline).
 - MVP4: Volumetrics dashboards (live + offline).
 - MVP5: Maintenance with online assignment-group scope editing.
+
+## Ingestion & data integrity (MVP2)
+
+After uploading files to a batch, select the batch in the Upload Center and either
+**Ingest All Files** or ingest each file individually. Ingestion streams each stored
+CSV/XLSX into `ticket_raw_rows` in bounded chunks (safe for very large dumps) and tracks
+progress in `ingestion_jobs`.
+
+Then click **Run Integrity Checks** to see:
+
+- Validation summary — total raw rows, rows-per-file, missing ticket IDs, missing created
+  dates, duplicate ticket numbers, exact-duplicate rows, and detected source columns.
+- An integrity report (pass / warn / fail per check).
+- A raw-row preview.
+
+The same checks can be confirmed by hand in `psql` using
+[`backend/sql/mvp2_integrity_checks.sql`](backend/sql/mvp2_integrity_checks.sql).
 
 ## Technology Stack
 

@@ -5,11 +5,19 @@ import {
   archiveBatch,
   createUpload,
   deleteBatch,
+  getIntegrityReport,
+  getRawRowsPreview,
+  getValidationSummary,
+  ingestBatch,
+  ingestFile,
   listBatchFiles,
   listBatches,
   type BatchView,
+  type IntegrityReport,
+  type RawRowsPreview,
   type UploadBatch,
   type UploadedFile,
+  type ValidationSummary,
 } from "./api/uploads";
 import CustomerSelector from "./CustomerSelector";
 
@@ -24,6 +32,12 @@ function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function checkClass(status: string): string {
+  if (status === "pass") return "pill pill-ok";
+  if (status === "fail") return "pill pill-error";
+  return "pill pill-warn";
 }
 
 function UploadCenter() {
@@ -42,8 +56,14 @@ function UploadCenter() {
   const [selectedBatchId, setSelectedBatchId] = useState<string | null>(null);
   const [batchFiles, setBatchFiles] = useState<UploadedFile[]>([]);
 
+  const [validation, setValidation] = useState<ValidationSummary | null>(null);
+  const [integrity, setIntegrity] = useState<IntegrityReport | null>(null);
+  const [preview, setPreview] = useState<RawRowsPreview | null>(null);
+
   const [isUploading, setIsUploading] = useState(false);
   const [isLoadingBatches, setIsLoadingBatches] = useState(false);
+  const [isIngesting, setIsIngesting] = useState(false);
+  const [isCheckingIntegrity, setIsCheckingIntegrity] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -54,8 +74,7 @@ function UploadCenter() {
     }
     setIsLoadingBatches(true);
     try {
-      const result = await listBatches(projectId.trim(), view);
-      setBatches(result);
+      setBatches(await listBatches(projectId.trim(), view));
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Unable to load batches");
     } finally {
@@ -67,13 +86,20 @@ function UploadCenter() {
     void refreshBatches();
   }, [refreshBatches]);
 
-  async function handleSelectBatch(batchId: string) {
-    setSelectedBatchId(batchId);
+  const refreshBatchFiles = useCallback(async (batchId: string) => {
     try {
       setBatchFiles(await listBatchFiles(batchId));
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Unable to load files");
     }
+  }, []);
+
+  function handleSelectBatch(batchId: string) {
+    setSelectedBatchId(batchId);
+    setValidation(null);
+    setIntegrity(null);
+    setPreview(null);
+    void refreshBatchFiles(batchId);
   }
 
   async function handleUpload() {
@@ -121,6 +147,65 @@ function UploadCenter() {
     }
   }
 
+  async function handleIngestBatch() {
+    if (!selectedBatchId) return;
+    setError(null);
+    setMessage(null);
+    setIsIngesting(true);
+    try {
+      const result = await ingestBatch(selectedBatchId);
+      const rows = result.jobs.reduce((total, job) => total + job.rows_processed, 0);
+      setMessage(`Ingested ${result.jobs.length} file(s), ${rows.toLocaleString()} raw rows.`);
+      await refreshBatchFiles(selectedBatchId);
+      await refreshBatches();
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Ingestion failed");
+    } finally {
+      setIsIngesting(false);
+    }
+  }
+
+  async function handleIngestFile(fileId: string) {
+    setError(null);
+    setMessage(null);
+    setIsIngesting(true);
+    try {
+      const job = await ingestFile(fileId);
+      setMessage(`Ingested file: ${job.rows_processed.toLocaleString()} raw rows.`);
+      if (selectedBatchId) {
+        await refreshBatchFiles(selectedBatchId);
+        await refreshBatches();
+      }
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Ingestion failed");
+    } finally {
+      setIsIngesting(false);
+    }
+  }
+
+  async function handleRunIntegrity() {
+    if (!selectedBatchId) return;
+    setError(null);
+    setMessage(null);
+    setIsCheckingIntegrity(true);
+    try {
+      const [summary, report, previewRows] = await Promise.all([
+        getValidationSummary(selectedBatchId),
+        getIntegrityReport(selectedBatchId),
+        getRawRowsPreview(selectedBatchId, 5),
+      ]);
+      setValidation(summary);
+      setIntegrity(report);
+      setPreview(previewRows);
+    } catch (requestError) {
+      setError(
+        requestError instanceof Error ? requestError.message : "Integrity checks failed"
+      );
+    } finally {
+      setIsCheckingIntegrity(false);
+    }
+  }
+
   async function handleDelete(batchId: string) {
     if (!window.confirm("Delete this staging batch? Uploaded files on disk are kept.")) return;
     try {
@@ -145,6 +230,8 @@ function UploadCenter() {
       setError(requestError instanceof Error ? requestError.message : "Archive failed");
     }
   }
+
+  const selectedBatch = batches.find((batch) => batch.id === selectedBatchId) ?? null;
 
   return (
     <section className="stack">
@@ -267,7 +354,7 @@ function UploadCenter() {
                 <th>Period</th>
                 <th>Status</th>
                 <th>Files</th>
-                <th>Size</th>
+                <th>Raw Rows</th>
                 <th>Actions</th>
               </tr>
             </thead>
@@ -281,14 +368,14 @@ function UploadCenter() {
                   <tr
                     key={batch.id}
                     className={selectedBatchId === batch.id ? "row-selected" : undefined}
-                    onClick={() => void handleSelectBatch(batch.id)}
+                    onClick={() => handleSelectBatch(batch.id)}
                   >
                     <td>{batch.batch_name}</td>
                     <td>{batch.ticket_type ?? "—"}</td>
                     <td>{batch.month_key ?? batch.snapshot_date ?? batch.period_type}</td>
                     <td>{batch.status}</td>
                     <td>{batch.uploaded_file_count ?? batch.file_count}</td>
-                    <td>{formatBytes(batch.total_size_bytes)}</td>
+                    <td>{batch.raw_row_count ?? 0}</td>
                     <td className="action-cell">
                       <button
                         type="button"
@@ -319,14 +406,25 @@ function UploadCenter() {
         </div>
       </div>
 
-      {selectedBatchId ? (
+      {selectedBatch ? (
         <div className="panel">
           <div className="panel-heading">
             <div>
-              <p className="label">Batch Files</p>
-              <h2>Files in Selected Batch</h2>
+              <p className="label">Selected Batch</p>
+              <h2>{selectedBatch.batch_name}</h2>
+            </div>
+            <div className="panel-actions">
+              <button
+                className="primary-button"
+                type="button"
+                onClick={() => void handleIngestBatch()}
+                disabled={isIngesting}
+              >
+                {isIngesting ? "Ingesting..." : "Ingest All Files"}
+              </button>
             </div>
           </div>
+
           <div className="table-scroll">
             <table className="details-table">
               <thead>
@@ -335,12 +433,13 @@ function UploadCenter() {
                   <th>Type</th>
                   <th>Size</th>
                   <th>Status</th>
+                  <th>Actions</th>
                 </tr>
               </thead>
               <tbody>
                 {batchFiles.length === 0 ? (
                   <tr>
-                    <td colSpan={4}>No files in this batch.</td>
+                    <td colSpan={5}>No files in this batch.</td>
                   </tr>
                 ) : (
                   batchFiles.map((file) => (
@@ -349,12 +448,157 @@ function UploadCenter() {
                       <td>{file.ticket_type}</td>
                       <td>{formatBytes(file.size_bytes)}</td>
                       <td>{file.status}</td>
+                      <td>
+                        <button
+                          type="button"
+                          className="link-button"
+                          disabled={isIngesting}
+                          onClick={() => void handleIngestFile(file.id)}
+                        >
+                          Ingest
+                        </button>
+                      </td>
                     </tr>
                   ))
                 )}
               </tbody>
             </table>
           </div>
+        </div>
+      ) : null}
+
+      {selectedBatch ? (
+        <div className="panel">
+          <div className="panel-heading">
+            <div>
+              <p className="label">Data Integrity</p>
+              <h2>Checks &amp; Verification</h2>
+            </div>
+            <div className="panel-actions">
+              <button
+                className="secondary-button"
+                type="button"
+                onClick={() => void handleRunIntegrity()}
+                disabled={isCheckingIntegrity}
+              >
+                {isCheckingIntegrity ? "Running..." : "Run Integrity Checks"}
+              </button>
+            </div>
+          </div>
+
+          {integrity ? (
+            <div className="summary-block">
+              <p>
+                Overall:{" "}
+                <span className={checkClass(integrity.overall_status)}>
+                  {integrity.overall_status.toUpperCase()}
+                </span>
+              </p>
+              <div className="table-scroll">
+                <table className="details-table">
+                  <thead>
+                    <tr>
+                      <th>Check</th>
+                      <th>Status</th>
+                      <th>Value</th>
+                      <th>Detail</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {integrity.checks.map((check) => (
+                      <tr key={check.key}>
+                        <td>{check.label}</td>
+                        <td>
+                          <span className={checkClass(check.status)}>{check.status}</span>
+                        </td>
+                        <td>{check.value.toLocaleString()}</td>
+                        <td>{check.detail}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : null}
+
+          {validation ? (
+            <div className="summary-block">
+              <div className="summary-grid">
+                <div className="info-card">
+                  <p className="label">Total Raw Rows</p>
+                  <strong>{validation.total_raw_rows.toLocaleString()}</strong>
+                </div>
+                <div className="info-card">
+                  <p className="label">Missing Ticket ID</p>
+                  <strong>{validation.missing_ticket_id_count.toLocaleString()}</strong>
+                </div>
+                <div className="info-card">
+                  <p className="label">Missing Created Date</p>
+                  <strong>{validation.missing_created_date_count.toLocaleString()}</strong>
+                </div>
+                <div className="info-card">
+                  <p className="label">Duplicate Ticket IDs</p>
+                  <strong>{validation.duplicate_ticket_id_count.toLocaleString()}</strong>
+                </div>
+                <div className="info-card">
+                  <p className="label">Exact Duplicate Rows</p>
+                  <strong>{validation.exact_duplicate_row_count.toLocaleString()}</strong>
+                </div>
+                <div className="info-card">
+                  <p className="label">Source Columns</p>
+                  <strong>{validation.detected_source_columns.length.toLocaleString()}</strong>
+                </div>
+              </div>
+
+              <p className="label">Rows by File</p>
+              <div className="table-scroll">
+                <table className="details-table">
+                  <thead>
+                    <tr>
+                      <th>File</th>
+                      <th>Raw Rows</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {validation.rows_by_uploaded_file.map((row) => (
+                      <tr key={row.uploaded_file_id}>
+                        <td>{row.original_filename}</td>
+                        <td>{row.row_count.toLocaleString()}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : null}
+
+          {preview && preview.rows.length > 0 ? (
+            <div className="summary-block">
+              <p className="label">Raw Row Preview (first {preview.rows.length})</p>
+              <div className="table-scroll">
+                <table className="details-table">
+                  <thead>
+                    <tr>
+                      <th>Row #</th>
+                      <th>Ticket #</th>
+                      <th>File</th>
+                      <th>Columns</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {preview.rows.map((row) => (
+                      <tr key={row.id}>
+                        <td>{row.row_number}</td>
+                        <td>{row.raw_ticket_number ?? "—"}</td>
+                        <td>{row.source_filename ?? "—"}</td>
+                        <td>{Object.keys(row.raw_data).length}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          ) : null}
         </div>
       ) : null}
     </section>

@@ -83,3 +83,99 @@ export function deleteBatch(batchId: string): Promise<UploadBatch> {
 export function archiveBatch(batchId: string): Promise<UploadBatch> {
   return requestJson<UploadBatch>(`/uploads/batches/${batchId}/archive`, { method: "POST" });
 }
+
+export type IngestionJob = {
+  id: string;
+  upload_batch_id: string;
+  uploaded_file_id: string | null;
+  job_type: string;
+  status: string;
+  rows_total: number;
+  rows_processed: number;
+  started_at: string | null;
+  completed_at: string | null;
+  error_message: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type BatchIngestResult = {
+  upload_batch_id: string;
+  jobs: IngestionJob[];
+};
+
+export type RowsByUploadedFile = {
+  uploaded_file_id: string;
+  original_filename: string;
+  saved_filename: string | null;
+  row_count: number;
+};
+
+export type ValidationSummary = {
+  upload_batch_id: string;
+  total_raw_rows: number;
+  missing_ticket_id_count: number;
+  missing_created_date_count: number;
+  duplicate_ticket_id_count: number;
+  duplicate_ticket_ids: Record<string, number>;
+  exact_duplicate_row_count: number;
+  detected_source_columns: string[];
+  rows_by_uploaded_file: RowsByUploadedFile[];
+  message: string | null;
+};
+
+export type RawRowPreview = {
+  id: string;
+  upload_batch_id: string;
+  uploaded_file_id: string;
+  ticket_type: string;
+  row_number: number;
+  source_filename: string | null;
+  raw_ticket_number: string | null;
+  raw_data: Record<string, unknown>;
+  row_hash: string | null;
+  created_at: string;
+};
+
+export type RawRowsPreview = {
+  upload_batch_id: string;
+  limit: number;
+  rows: RawRowPreview[];
+  message: string | null;
+};
+
+export type IntegrityCheck = {
+  key: string;
+  label: string;
+  status: string;
+  value: number;
+  detail: string;
+};
+
+export type IntegrityReport = {
+  upload_batch_id: string;
+  overall_status: string;
+  checks: IntegrityCheck[];
+};
+
+export function ingestFile(fileId: string): Promise<IngestionJob> {
+  return requestJson<IngestionJob>(`/uploads/files/${fileId}/ingest`, { method: "POST" });
+}
+
+export function ingestBatch(batchId: string): Promise<BatchIngestResult> {
+  return requestJson<BatchIngestResult>(`/uploads/batches/${batchId}/ingest`, { method: "POST" });
+}
+
+export function getValidationSummary(batchId: string): Promise<ValidationSummary> {
+  return requestJson<ValidationSummary>(`/uploads/batches/${batchId}/validation-summary`);
+}
+
+export function getRawRowsPreview(batchId: string, limit = 5): Promise<RawRowsPreview> {
+  return requestJson<RawRowsPreview>(
+    `/uploads/batches/${batchId}/raw-rows/preview?limit=${limit}`
+  );
+}
+
+export function getIntegrityReport(batchId: string): Promise<IntegrityReport> {
+  return requestJson<IntegrityReport>(`/uploads/batches/${batchId}/integrity-report`);
+}
