@@ -177,6 +177,30 @@ export function ingestBatch(batchId: string): Promise<BatchIngestResult> {
   return requestJson<BatchIngestResult>(`/uploads/batches/${batchId}/ingest`, { method: "POST" });
 }
 
+export type PendingIngestBatchResult = {
+  upload_batch_id: string;
+  batch_name: string;
+  status: string;
+  rows_processed: number;
+  error: string | null;
+};
+
+export type PendingIngestResponse = {
+  project_id: string;
+  batches_processed: number;
+  batches_succeeded: number;
+  batches_failed: number;
+  raw_rows_inserted: number;
+  results: PendingIngestBatchResult[];
+};
+
+export function ingestPending(projectId: string): Promise<PendingIngestResponse> {
+  const params = new URLSearchParams({ project_id: projectId });
+  return requestJson<PendingIngestResponse>(`/uploads/ingest-pending?${params.toString()}`, {
+    method: "POST",
+  });
+}
+
 export function getValidationSummary(batchId: string): Promise<ValidationSummary> {
   return requestJson<ValidationSummary>(`/uploads/batches/${batchId}/validation-summary`);
 }

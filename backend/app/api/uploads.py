@@ -14,6 +14,8 @@ from app.schemas.upload import (
     BatchIngestResponse,
     IngestionJobResponse,
     IntegrityReportResponse,
+    PendingIngestBatchResult,
+    PendingIngestResponse,
     RawRowPreviewItem,
     RawRowsPreviewResponse,
     RowsByUploadedFileResponse,
@@ -29,6 +31,7 @@ from app.services.ingestion import (
     build_validation_summary,
     ingest_upload_batch,
     ingest_uploaded_file,
+    pending_ingest_batch_ids,
 )
 from app.services.integrity import build_integrity_report
 from app.services.upload_lifecycle import (
@@ -337,6 +340,59 @@ def ingest_batch(
     return BatchIngestResponse(
         upload_batch_id=upload_batch_id,
         jobs=[IngestionJobResponse.model_validate(job) for job in jobs],
+    )
+
+
+@router.post("/ingest-pending", response_model=PendingIngestResponse)
+def ingest_pending_batches(
+    db: DbSession,
+    project_id: Annotated[UUID, Query()],
+) -> PendingIngestResponse:
+    project = db.get(Project, project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project was not found.")
+
+    batch_ids = pending_ingest_batch_ids(db, project_id)
+    results: list[PendingIngestBatchResult] = []
+    raw_rows_inserted = 0
+    succeeded = 0
+    failed = 0
+
+    for batch_id in batch_ids:
+        batch = db.get(UploadBatch, batch_id)
+        batch_name = batch.batch_name if batch is not None else str(batch_id)
+        try:
+            jobs = ingest_upload_batch(db, batch_id)
+            rows = sum(job.rows_processed for job in jobs)
+            raw_rows_inserted += rows
+            succeeded += 1
+            results.append(
+                PendingIngestBatchResult(
+                    upload_batch_id=batch_id,
+                    batch_name=batch_name,
+                    status="INGESTED",
+                    rows_processed=rows,
+                )
+            )
+        except (IngestionError, FileNotFoundError) as exc:
+            failed += 1
+            results.append(
+                PendingIngestBatchResult(
+                    upload_batch_id=batch_id,
+                    batch_name=batch_name,
+                    status="FAILED",
+                    rows_processed=0,
+                    error=str(exc),
+                )
+            )
+
+    return PendingIngestResponse(
+        project_id=project_id,
+        batches_processed=len(batch_ids),
+        batches_succeeded=succeeded,
+        batches_failed=failed,
+        raw_rows_inserted=raw_rows_inserted,
+        results=results,
     )
 
 

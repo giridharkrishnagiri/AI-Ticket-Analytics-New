@@ -453,6 +453,26 @@ def ingest_uploaded_file(db: Session, uploaded_file_id: UUID) -> IngestionJob:
     return refreshed if refreshed is not None else ingestion_job
 
 
+PENDING_INGEST_STATUSES = (
+    BATCH_STATUS_UPLOADED,
+    BATCH_STATUS_INGESTING,
+    BATCH_STATUS_INGESTION_FAILED,
+)
+
+
+def pending_ingest_batch_ids(db: Session, project_id: UUID) -> list[UUID]:
+    return list(
+        db.scalars(
+            select(UploadBatch.id)
+            .where(
+                UploadBatch.project_id == project_id,
+                UploadBatch.status.in_(PENDING_INGEST_STATUSES),
+            )
+            .order_by(UploadBatch.created_at.asc())
+        ).all()
+    )
+
+
 def ingest_upload_batch(db: Session, upload_batch_id: UUID) -> list[IngestionJob]:
     uploaded_file_ids = list(
         db.scalars(

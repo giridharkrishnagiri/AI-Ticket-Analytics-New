@@ -10,6 +10,7 @@ import {
   getValidationSummary,
   ingestBatch,
   ingestFile,
+  ingestPending,
   listBatchFiles,
   listBatches,
   type BatchView,
@@ -136,6 +137,30 @@ function UploadCenter() {
       setError(requestError instanceof Error ? requestError.message : "Upload failed");
     } finally {
       setIsUploading(false);
+    }
+  }
+
+  async function handleIngestPending() {
+    if (!projectId.trim()) {
+      setError("Select a customer / project first.");
+      return;
+    }
+    setError(null);
+    setMessage(null);
+    setIsIngesting(true);
+    try {
+      const result = await ingestPending(projectId.trim());
+      const failedNote =
+        result.batches_failed > 0 ? `, ${result.batches_failed} failed` : "";
+      setMessage(
+        `Ingested ${result.batches_succeeded} of ${result.batches_processed} pending batch(es), ` +
+          `${result.raw_rows_inserted.toLocaleString()} raw rows${failedNote}.`
+      );
+      await refreshBatches();
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Ingestion failed");
+    } finally {
+      setIsIngesting(false);
     }
   }
 
@@ -303,6 +328,14 @@ function UploadCenter() {
               <option value="history">History</option>
               <option value="all">All</option>
             </select>
+            <button
+              className="primary-button"
+              type="button"
+              onClick={() => void handleIngestPending()}
+              disabled={isIngesting || !projectId.trim()}
+            >
+              {isIngesting ? "Ingesting..." : "Ingest All Pending"}
+            </button>
             <button
               className="secondary-button"
               type="button"

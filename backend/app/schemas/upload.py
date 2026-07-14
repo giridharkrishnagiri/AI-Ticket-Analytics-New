@@ -88,6 +88,23 @@ class BatchIngestResponse(BaseModel):
     jobs: list[IngestionJobResponse]
 
 
+class PendingIngestBatchResult(BaseModel):
+    upload_batch_id: UUID
+    batch_name: str
+    status: str
+    rows_processed: int
+    error: str | None = None
+
+
+class PendingIngestResponse(BaseModel):
+    project_id: UUID
+    batches_processed: int
+    batches_succeeded: int
+    batches_failed: int
+    raw_rows_inserted: int
+    results: list[PendingIngestBatchResult]
+
+
 class RawRowPreviewItem(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
