@@ -22,6 +22,7 @@ from app.models.mixins import TimestampMixin, UuidPrimaryKeyMixin
 if TYPE_CHECKING:
     from app.models.ingestion_job import IngestionJob
     from app.models.project import Project
+    from app.models.ticket import Ticket
     from app.models.ticket_raw_row import TicketRawRow
     from app.models.uploaded_file import UploadedFile
 
@@ -64,3 +65,4 @@ class UploadBatch(UuidPrimaryKeyMixin, TimestampMixin, Base):
         back_populates="upload_batch",
         cascade="all, delete-orphan",
     )
+    tickets: Mapped[list[Ticket]] = relationship(back_populates="upload_batch")

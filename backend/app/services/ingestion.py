@@ -205,10 +205,21 @@ def iter_csv_rows(path: Path) -> Iterator[ParsedSourceRow]:
                 yield ParsedSourceRow(row_number=row_number, raw_data=raw_data)
 
 
-def iter_xlsx_rows(path: Path) -> Iterator[ParsedSourceRow]:
+def list_xlsx_sheets(path: Path) -> list[str]:
     workbook = load_workbook(path, read_only=True, data_only=True)
     try:
-        worksheet = workbook.worksheets[0]
+        return list(workbook.sheetnames)
+    finally:
+        workbook.close()
+
+
+def iter_xlsx_rows(path: Path, sheet_name: str | None = None) -> Iterator[ParsedSourceRow]:
+    workbook = load_workbook(path, read_only=True, data_only=True)
+    try:
+        if sheet_name and sheet_name in workbook.sheetnames:
+            worksheet = workbook[sheet_name]
+        else:
+            worksheet = workbook.worksheets[0]
         rows = worksheet.iter_rows(values_only=True)
         try:
             headers = make_unique_headers(list(next(rows)))
@@ -222,13 +233,13 @@ def iter_xlsx_rows(path: Path) -> Iterator[ParsedSourceRow]:
         workbook.close()
 
 
-def iter_ticket_file_rows(path: Path) -> Iterator[ParsedSourceRow]:
+def iter_ticket_file_rows(path: Path, sheet_name: str | None = None) -> Iterator[ParsedSourceRow]:
     extension = path.suffix.lower()
     if extension == ".csv":
         yield from iter_csv_rows(path)
         return
     if extension == ".xlsx":
-        yield from iter_xlsx_rows(path)
+        yield from iter_xlsx_rows(path, sheet_name=sheet_name)
         return
     raise UnsupportedIngestionFileTypeError(f"Unsupported file extension: {extension}")
 
@@ -389,7 +400,7 @@ def ingest_uploaded_file(db: Session, uploaded_file_id: UUID) -> IngestionJob:
             pending_rows.clear()
 
     try:
-        for parsed_row in iter_ticket_file_rows(file_path):
+        for parsed_row in iter_ticket_file_rows(file_path, sheet_name=uploaded_file.sheet_name):
             pending_rows.append(
                 {
                     "id": uuid4(),

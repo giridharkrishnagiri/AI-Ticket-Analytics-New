@@ -8,11 +8,13 @@ import {
   getIntegrityReport,
   getRawRowsPreview,
   getValidationSummary,
+  getXlsxSheets,
   ingestBatch,
   ingestFile,
   ingestPending,
   listBatchFiles,
   listBatches,
+  reingestFile,
   type BatchView,
   type IntegrityReport,
   type RawRowsPreview,
@@ -64,6 +66,12 @@ function UploadCenter() {
   const [isCheckingIntegrity, setIsCheckingIntegrity] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Sheet selection state for multi-sheet xlsx re-ingestion
+  const [sheetFileId, setSheetFileId] = useState<string | null>(null);
+  const [availableSheets, setAvailableSheets] = useState<string[]>([]);
+  const [selectedSheet, setSelectedSheet] = useState<string>("");
+  const [isLoadingSheets, setIsLoadingSheets] = useState(false);
 
   const refreshBatches = useCallback(async () => {
     if (!projectId.trim()) {
@@ -195,6 +203,46 @@ function UploadCenter() {
       }
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "Ingestion failed");
+    } finally {
+      setIsIngesting(false);
+    }
+  }
+
+  async function handleOpenSheetSelector(fileId: string) {
+    setSheetFileId(fileId);
+    setAvailableSheets([]);
+    setSelectedSheet("");
+    setIsLoadingSheets(true);
+    try {
+      const result = await getXlsxSheets(fileId);
+      setAvailableSheets(result.sheets);
+      if (result.sheets.length > 0) setSelectedSheet(result.sheets[0]);
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Could not load sheets");
+      setSheetFileId(null);
+    } finally {
+      setIsLoadingSheets(false);
+    }
+  }
+
+  async function handleReingestWithSheet() {
+    if (!sheetFileId || !selectedSheet) return;
+    setError(null);
+    setMessage(null);
+    setIsIngesting(true);
+    try {
+      const job = await reingestFile(sheetFileId, selectedSheet);
+      setMessage(
+        `Re-ingested from sheet "${selectedSheet}": ${job.rows_processed.toLocaleString()} raw rows.`
+      );
+      setSheetFileId(null);
+      setAvailableSheets([]);
+      if (selectedBatchId) {
+        await refreshBatchFiles(selectedBatchId);
+        await refreshBatches();
+      }
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Re-ingestion failed");
     } finally {
       setIsIngesting(false);
     }
@@ -443,22 +491,75 @@ function UploadCenter() {
                   </tr>
                 ) : (
                   batchFiles.map((file) => (
-                    <tr key={file.id}>
-                      <td>{file.original_filename}</td>
-                      <td>{file.ticket_type}</td>
-                      <td>{formatBytes(file.size_bytes)}</td>
-                      <td>{file.status}</td>
-                      <td>
-                        <button
-                          type="button"
-                          className="link-button"
-                          disabled={isIngesting}
-                          onClick={() => void handleIngestFile(file.id)}
-                        >
-                          Ingest
-                        </button>
-                      </td>
-                    </tr>
+                    <>
+                      <tr key={file.id}>
+                        <td>{file.original_filename}</td>
+                        <td>{file.ticket_type}</td>
+                        <td>{formatBytes(file.size_bytes)}</td>
+                        <td>{file.status}</td>
+                        <td className="action-cell">
+                          <button
+                            type="button"
+                            className="link-button"
+                            disabled={isIngesting}
+                            onClick={() => void handleIngestFile(file.id)}
+                          >
+                            Ingest
+                          </button>
+                          {file.original_filename.toLowerCase().endsWith(".xlsx") ? (
+                            <button
+                              type="button"
+                              className="link-button"
+                              disabled={isIngesting || isLoadingSheets}
+                              onClick={() => {
+                                if (sheetFileId === file.id) {
+                                  setSheetFileId(null);
+                                } else {
+                                  void handleOpenSheetSelector(file.id);
+                                }
+                              }}
+                            >
+                              {sheetFileId === file.id ? "Cancel" : "Select Sheet"}
+                            </button>
+                          ) : null}
+                        </td>
+                      </tr>
+                      {sheetFileId === file.id ? (
+                        <tr key={`${file.id}-sheets`}>
+                          <td colSpan={5}>
+                            <div className="sheet-selector">
+                              {isLoadingSheets ? (
+                                <span>Loading worksheets…</span>
+                              ) : availableSheets.length === 0 ? (
+                                <span>No worksheets found.</span>
+                              ) : (
+                                <>
+                                  <span className="label">Worksheet:</span>
+                                  <select
+                                    value={selectedSheet}
+                                    onChange={(e) => setSelectedSheet(e.target.value)}
+                                  >
+                                    {availableSheets.map((sheet) => (
+                                      <option key={sheet} value={sheet}>
+                                        {sheet}
+                                      </option>
+                                    ))}
+                                  </select>
+                                  <button
+                                    type="button"
+                                    className="primary-button"
+                                    disabled={isIngesting || !selectedSheet}
+                                    onClick={() => void handleReingestWithSheet()}
+                                  >
+                                    {isIngesting ? "Re-ingesting…" : "Re-ingest from Sheet"}
+                                  </button>
+                                </>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      ) : null}
+                    </>
                   ))
                 )}
               </tbody>

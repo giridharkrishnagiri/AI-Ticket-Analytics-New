@@ -214,3 +214,21 @@ export function getRawRowsPreview(batchId: string, limit = 5): Promise<RawRowsPr
 export function getIntegrityReport(batchId: string): Promise<IntegrityReport> {
   return requestJson<IntegrityReport>(`/uploads/batches/${batchId}/integrity-report`);
 }
+
+export type XlsxSheetsResponse = {
+  uploaded_file_id: string;
+  original_filename: string;
+  sheets: string[];
+};
+
+export function getXlsxSheets(fileId: string): Promise<XlsxSheetsResponse> {
+  return requestJson<XlsxSheetsResponse>(`/uploads/files/${fileId}/sheets`);
+}
+
+export function reingestFile(fileId: string, sheetName?: string): Promise<IngestionJob> {
+  return requestJson<IngestionJob>(`/uploads/files/${fileId}/reingest`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ sheet_name: sheetName ?? null }),
+  });
+}

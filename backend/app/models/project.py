@@ -11,7 +11,10 @@ from app.db.base import Base
 from app.models.mixins import TimestampMixin, UuidPrimaryKeyMixin
 
 if TYPE_CHECKING:
+    from app.models.application_inventory_item import ApplicationInventoryItem
+    from app.models.assignment_group_scope import AssignmentGroupScope
     from app.models.client import Client
+    from app.models.ticket import Ticket
     from app.models.upload_batch import UploadBatch
 
 
@@ -37,6 +40,15 @@ class Project(UuidPrimaryKeyMixin, TimestampMixin, Base):
 
     client: Mapped[Client] = relationship(back_populates="projects")
     upload_batches: Mapped[list[UploadBatch]] = relationship(
+        back_populates="project",
+        cascade="all, delete-orphan",
+    )
+    tickets: Mapped[list[Ticket]] = relationship(back_populates="project")
+    application_inventory_items: Mapped[list[ApplicationInventoryItem]] = relationship(
+        back_populates="project",
+        cascade="all, delete-orphan",
+    )
+    assignment_group_scopes: Mapped[list[AssignmentGroupScope]] = relationship(
         back_populates="project",
         cascade="all, delete-orphan",
     )

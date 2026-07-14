@@ -41,6 +41,7 @@ class UploadedFile(UuidPrimaryKeyMixin, TimestampMixin, Base):
     checksum_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     status: Mapped[str] = mapped_column(String(40), nullable=False, default="stored", index=True)
     error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    sheet_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     upload_batch: Mapped[UploadBatch] = relationship(back_populates="uploaded_files")
     raw_rows: Mapped[list[TicketRawRow]] = relationship(

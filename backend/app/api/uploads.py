@@ -18,19 +18,23 @@ from app.schemas.upload import (
     PendingIngestResponse,
     RawRowPreviewItem,
     RawRowsPreviewResponse,
+    ReingestFileRequest,
     RowsByUploadedFileResponse,
     UploadBatchResponse,
     UploadedFileResponse,
     UploadResponse,
     UploadResultItem,
     ValidationSummaryResponse,
+    XlsxSheetsResponse,
 )
 from app.services.ingestion import (
     IngestionError,
     IngestionJobAlreadyRunningError,
+    UnsupportedIngestionFileTypeError,
     build_validation_summary,
     ingest_upload_batch,
     ingest_uploaded_file,
+    list_xlsx_sheets,
     pending_ingest_batch_ids,
 )
 from app.services.integrity import build_integrity_report
@@ -463,6 +467,54 @@ def get_validation_summary(
         ],
         message=summary.message,
     )
+
+
+@router.get("/files/{uploaded_file_id}/sheets", response_model=XlsxSheetsResponse)
+def get_xlsx_sheets(db: DbSession, uploaded_file_id: UUID) -> XlsxSheetsResponse:
+    """Return the worksheet names of an uploaded .xlsx file."""
+    uploaded_file = db.get(UploadedFile, uploaded_file_id)
+    if uploaded_file is None:
+        raise HTTPException(status_code=404, detail="Uploaded file was not found.")
+    file_path = Path(uploaded_file.storage_path)
+    if not file_path.exists():
+        raise HTTPException(status_code=404, detail="Stored file was not found on disk.")
+    if file_path.suffix.lower() != ".xlsx":
+        raise HTTPException(status_code=422, detail="Sheet listing is only available for .xlsx files.")
+    try:
+        sheets = list_xlsx_sheets(file_path)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Could not read workbook: {exc}") from exc
+    return XlsxSheetsResponse(
+        uploaded_file_id=uploaded_file_id,
+        original_filename=uploaded_file.original_filename,
+        sheets=sheets,
+    )
+
+
+@router.post("/files/{uploaded_file_id}/reingest", response_model=IngestionJobResponse)
+def reingest_file(
+    db: DbSession,
+    uploaded_file_id: UUID,
+    body: ReingestFileRequest,
+) -> IngestionJobResponse:
+    """Re-ingest an uploaded file, optionally selecting a specific worksheet."""
+    uploaded_file = db.get(UploadedFile, uploaded_file_id)
+    if uploaded_file is None:
+        raise HTTPException(status_code=404, detail="Uploaded file was not found.")
+
+    if body.sheet_name is not None:
+        uploaded_file.sheet_name = body.sheet_name.strip() or None
+        db.flush()
+
+    try:
+        job = ingest_uploaded_file(db, uploaded_file_id)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except IngestionJobAlreadyRunningError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except IngestionError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return IngestionJobResponse.model_validate(job)
 
 
 @router.get(

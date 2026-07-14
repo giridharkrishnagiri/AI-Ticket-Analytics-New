@@ -147,6 +147,16 @@ class ValidationSummaryResponse(BaseModel):
     message: str | None = None
 
 
+class XlsxSheetsResponse(BaseModel):
+    uploaded_file_id: UUID
+    original_filename: str
+    sheets: list[str]
+
+
+class ReingestFileRequest(BaseModel):
+    sheet_name: str | None = None
+
+
 class IntegrityCheckResponse(BaseModel):
     key: str
     label: str
