@@ -4,7 +4,8 @@ setlocal
 cd /d "%~dp0backend"
 
 if "%AMS_BACKEND_PORT%"=="" set "AMS_BACKEND_PORT=8010"
-if "%AMS_BACKEND_RELOAD%"=="" set "AMS_BACKEND_RELOAD=0"
+rem Auto-reload on code changes by default. Set AMS_BACKEND_RELOAD=0 to disable.
+if "%AMS_BACKEND_RELOAD%"=="" set "AMS_BACKEND_RELOAD=1"
 
 set UV_CACHE_DIR=%CD%\.uv-cache
 
