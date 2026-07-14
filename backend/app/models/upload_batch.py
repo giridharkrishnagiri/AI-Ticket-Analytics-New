@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import datetime
 from typing import TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import (
     BigInteger,
-    Date,
     DateTime,
     ForeignKey,
     Integer,
@@ -30,7 +29,7 @@ if TYPE_CHECKING:
 class UploadBatch(UuidPrimaryKeyMixin, TimestampMixin, Base):
     __tablename__ = "upload_batches"
     __table_args__ = (
-        UniqueConstraint("project_id", "month_key", "batch_name", name="uq_upload_batches_name"),
+        UniqueConstraint("project_id", "batch_name", name="uq_upload_batches_project_name"),
     )
 
     project_id: Mapped[UUID] = mapped_column(
@@ -39,15 +38,6 @@ class UploadBatch(UuidPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
         index=True,
     )
-    month_key: Mapped[str | None] = mapped_column(String(7), nullable=True, index=True)
-    period_type: Mapped[str] = mapped_column(
-        String(40),
-        nullable=False,
-        default="MONTHLY",
-        server_default="MONTHLY",
-        index=True,
-    )
-    snapshot_date: Mapped[date | None] = mapped_column(Date, nullable=True, index=True)
     batch_name: Mapped[str] = mapped_column(String(255), nullable=False)
     source_system: Mapped[str | None] = mapped_column(String(120), nullable=True)
     status: Mapped[str] = mapped_column(String(40), nullable=False, default="UPLOADED", index=True)

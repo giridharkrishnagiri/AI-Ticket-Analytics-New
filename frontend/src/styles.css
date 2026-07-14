@@ -127,6 +127,12 @@ body {
   font-size: 13px;
 }
 
+.helper-text {
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 400;
+}
+
 .form-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));

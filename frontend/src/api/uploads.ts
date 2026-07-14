@@ -3,9 +3,6 @@ import { apiBaseUrl, requestJson } from "./client";
 export type UploadBatch = {
   id: string;
   project_id: string;
-  month_key: string | null;
-  period_type: string;
-  snapshot_date: string | null;
   batch_name: string;
   source_system: string | null;
   status: string;
@@ -40,9 +37,23 @@ export type UploadedFile = {
   updated_at: string;
 };
 
-export type UploadCreateResponse = {
-  batch: UploadBatch;
-  files: UploadedFile[];
+export type UploadResultItem = {
+  filename: string;
+  status: string;
+  upload_batch_id: string | null;
+  uploaded_file_id: string | null;
+  batch_name: string | null;
+  size_bytes: number | null;
+  message: string | null;
+};
+
+export type UploadResponse = {
+  project_id: string;
+  ticket_type: string;
+  files: UploadResultItem[];
+  files_selected: number;
+  files_uploaded: number;
+  files_failed: number;
 };
 
 export type BatchView = "active" | "history" | "all";
@@ -56,7 +67,7 @@ export function listBatchFiles(batchId: string): Promise<UploadedFile[]> {
   return requestJson<UploadedFile[]>(`/uploads/batches/${batchId}/files`);
 }
 
-export async function createUpload(formData: FormData): Promise<UploadCreateResponse> {
+export async function createUpload(formData: FormData): Promise<UploadResponse> {
   const response = await fetch(`${apiBaseUrl}/uploads`, {
     method: "POST",
     body: formData,
@@ -73,7 +84,7 @@ export async function createUpload(formData: FormData): Promise<UploadCreateResp
     }
     throw new Error(detail);
   }
-  return response.json() as Promise<UploadCreateResponse>;
+  return response.json() as Promise<UploadResponse>;
 }
 
 export function deleteBatch(batchId: string): Promise<UploadBatch> {

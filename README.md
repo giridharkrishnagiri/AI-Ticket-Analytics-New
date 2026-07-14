@@ -96,8 +96,9 @@ The seed prints a Project ID to use in the Upload Center.
 ```
 
 Open `http://127.0.0.1:5180`. The Upload Center lets you pick a customer/project, choose a
-ticket type and period, name a batch, and upload one or more CSV/XLSX files. Uploaded batches
-are listed with Active / History / All views.
+ticket type, enter a batch name, and upload one or more CSV/XLSX files. Each file becomes its
+own upload batch named `"<file name> - <batch name>"`, so every file is an independently
+re-processable unit. Uploaded batches are listed with Active / History / All views.
 
 ## Development checks
 

@@ -44,9 +44,6 @@ function UploadCenter() {
   const [projectId, setProjectId] = useState("");
   const [, setSelectedProject] = useState<ProjectOption | null>(null);
   const [ticketType, setTicketType] = useState("INCIDENT");
-  const [periodType, setPeriodType] = useState("MONTHLY");
-  const [monthKey, setMonthKey] = useState("");
-  const [snapshotDate, setSnapshotDate] = useState("");
   const [batchName, setBatchName] = useState("");
   const [files, setFiles] = useState<FileList | null>(null);
   const [fileInputKey, setFileInputKey] = useState(0);
@@ -121,22 +118,17 @@ function UploadCenter() {
     const formData = new FormData();
     formData.append("project_id", projectId.trim());
     formData.append("ticket_type", ticketType);
-    formData.append("period_type", periodType);
     formData.append("batch_name", batchName.trim());
-    if (periodType === "MONTHLY") {
-      formData.append("month_key", monthKey.trim());
-    } else if (snapshotDate.trim()) {
-      formData.append("snapshot_date", snapshotDate.trim());
-    }
     Array.from(files).forEach((file) => formData.append("files", file));
 
     setIsUploading(true);
     try {
       const response = await createUpload(formData);
+      const failedNote = response.files_failed > 0 ? `, ${response.files_failed} failed` : "";
       setMessage(
-        `Uploaded ${response.files.length} file(s) into batch "${response.batch.batch_name}".`
+        `Uploaded ${response.files_uploaded} of ${response.files_selected} file(s) ` +
+          `as separate batches${failedNote}.`
       );
-      setBatchName("");
       setFiles(null);
       setFileInputKey((key) => key + 1);
       await refreshBatches();
@@ -260,38 +252,15 @@ function UploadCenter() {
             </select>
           </label>
           <label className="field">
-            <span>Period Type</span>
-            <select value={periodType} onChange={(event) => setPeriodType(event.target.value)}>
-              <option value="MONTHLY">Monthly</option>
-              <option value="SNAPSHOT">Snapshot</option>
-            </select>
-          </label>
-          {periodType === "MONTHLY" ? (
-            <label className="field">
-              <span>Month (YYYY-MM)</span>
-              <input
-                type="month"
-                value={monthKey}
-                onChange={(event) => setMonthKey(event.target.value)}
-              />
-            </label>
-          ) : (
-            <label className="field">
-              <span>Snapshot Date</span>
-              <input
-                type="date"
-                value={snapshotDate}
-                onChange={(event) => setSnapshotDate(event.target.value)}
-              />
-            </label>
-          )}
-          <label className="field">
             <span>Batch Name</span>
             <input
               value={batchName}
               onChange={(event) => setBatchName(event.target.value)}
-              placeholder="e.g. June 2026 Incidents"
+              placeholder="e.g. Jan25-May26 IM"
             />
+            <span className="helper-text">
+              Each file becomes its own batch named "&lt;file name&gt; - &lt;batch name&gt;".
+            </span>
           </label>
           <label className="field">
             <span>Files (.csv / .xlsx)</span>
@@ -351,7 +320,6 @@ function UploadCenter() {
               <tr>
                 <th>Batch</th>
                 <th>Type</th>
-                <th>Period</th>
                 <th>Status</th>
                 <th>Files</th>
                 <th>Raw Rows</th>
@@ -361,7 +329,7 @@ function UploadCenter() {
             <tbody>
               {batches.length === 0 ? (
                 <tr>
-                  <td colSpan={7}>No batches for this view.</td>
+                  <td colSpan={6}>No batches for this view.</td>
                 </tr>
               ) : (
                 batches.map((batch) => (
@@ -372,7 +340,6 @@ function UploadCenter() {
                   >
                     <td>{batch.batch_name}</td>
                     <td>{batch.ticket_type ?? "—"}</td>
-                    <td>{batch.month_key ?? batch.snapshot_date ?? batch.period_type}</td>
                     <td>{batch.status}</td>
                     <td>{batch.uploaded_file_count ?? batch.file_count}</td>
                     <td>{batch.raw_row_count ?? 0}</td>

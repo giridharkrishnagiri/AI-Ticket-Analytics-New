@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date
+from pathlib import Path
 from typing import Annotated
 from uuid import UUID
 
@@ -18,8 +18,9 @@ from app.schemas.upload import (
     RawRowsPreviewResponse,
     RowsByUploadedFileResponse,
     UploadBatchResponse,
-    UploadCreateResponse,
     UploadedFileResponse,
+    UploadResponse,
+    UploadResultItem,
     ValidationSummaryResponse,
 )
 from app.services.ingestion import (
@@ -44,7 +45,6 @@ router = APIRouter(prefix="/uploads", tags=["uploads"])
 DbSession = Annotated[Session, Depends(get_db)]
 
 ALLOWED_TICKET_TYPES = {"INCIDENT", "SERVICE_CATALOG_TASK", "PROBLEM", "CHANGE"}
-ALLOWED_PERIOD_TYPES = {"MONTHLY", "SNAPSHOT"}
 
 
 def _normalize_ticket_type(value: str) -> str:
@@ -60,45 +60,30 @@ def _normalize_ticket_type(value: str) -> str:
     return normalized
 
 
-def _normalize_period_type(value: str) -> str:
-    normalized = value.strip().upper()
-    if normalized not in ALLOWED_PERIOD_TYPES:
-        raise HTTPException(
-            status_code=422,
-            detail=f"Unsupported period_type '{value}'. Use MONTHLY or SNAPSHOT.",
-        )
-    return normalized
+def build_per_file_batch_name(filename: str, batch_name: str) -> str:
+    """Bulk upload names each batch "<file name> - <batch name>"."""
+    file_stem = Path(filename).stem.strip() or "file"
+    base = batch_name.strip()
+    combined = f"{file_stem} - {base}" if base else file_stem
+    return combined[:255]
 
 
-def _validate_month_key(month_key: str | None) -> str:
-    if not month_key:
-        raise HTTPException(
-            status_code=422,
-            detail="month_key (YYYY-MM) is required for MONTHLY uploads.",
-        )
-    text = month_key.strip()
-    try:
-        year, month = text.split("-")
-        if len(year) != 4 or not (1 <= int(month) <= 12):
-            raise ValueError
-    except (ValueError, AttributeError) as exc:
-        raise HTTPException(
-            status_code=422,
-            detail=f"month_key must be in YYYY-MM format, got '{month_key}'.",
-        ) from exc
-    return text
-
-
-def _parse_snapshot_date(snapshot_date: str | None) -> date:
-    if not snapshot_date or not snapshot_date.strip():
-        return utc_now().date()
-    try:
-        return date.fromisoformat(snapshot_date.strip())
-    except ValueError as exc:
-        raise HTTPException(
-            status_code=422,
-            detail=f"snapshot_date must be in YYYY-MM-DD format, got '{snapshot_date}'.",
-        ) from exc
+def unique_upload_batch_name(db: Session, project_id: UUID, candidate: str) -> str:
+    candidate = candidate[:255]
+    existing = set(
+        db.scalars(
+            select(UploadBatch.batch_name).where(UploadBatch.project_id == project_id)
+        ).all()
+    )
+    if candidate not in existing:
+        return candidate
+    index = 2
+    while True:
+        suffix = f" ({index})"
+        name = f"{candidate[: 255 - len(suffix)]}{suffix}"
+        if name not in existing:
+            return name
+        index += 1
 
 
 def _batch_ticket_type(db: Session, upload_batch_id: UUID) -> str | None:
@@ -141,108 +126,117 @@ def _get_batch_or_404(db: Session, upload_batch_id: UUID) -> UploadBatch:
     return batch
 
 
-@router.post("", response_model=UploadCreateResponse)
+@router.post("", response_model=UploadResponse)
 async def create_upload(
     db: DbSession,
     project_id: Annotated[UUID, Form()],
     ticket_type: Annotated[str, Form()],
     batch_name: Annotated[str, Form()],
     files: Annotated[list[UploadFile], File()],
-    period_type: Annotated[str, Form()] = "MONTHLY",
-    month_key: Annotated[str | None, Form()] = None,
-    snapshot_date: Annotated[str | None, Form()] = None,
     source_system: Annotated[str | None, Form()] = None,
     uploaded_by: Annotated[str | None, Form()] = None,
-) -> UploadCreateResponse:
+) -> UploadResponse:
+    """Store uploaded files as one upload batch per file.
+
+    Each batch is named "<file name> - <batch name>" so every file is an
+    independently re-processable unit in upload history.
+    """
     project = db.get(Project, project_id)
     if project is None:
         raise HTTPException(status_code=404, detail="Project was not found.")
 
     normalized_ticket_type = _normalize_ticket_type(ticket_type)
-    normalized_period_type = _normalize_period_type(period_type)
-    batch_name_value = batch_name.strip()
-    if not batch_name_value:
+    base_batch_name = batch_name.strip()
+    if not base_batch_name:
         raise HTTPException(status_code=422, detail="batch_name is required.")
-
-    resolved_month_key: str | None = None
-    resolved_snapshot_date: date | None = None
-    if normalized_period_type == "MONTHLY":
-        resolved_month_key = _validate_month_key(month_key)
-    else:
-        resolved_snapshot_date = _parse_snapshot_date(snapshot_date)
-
     if not files:
         raise HTTPException(status_code=422, detail="Select at least one file to upload.")
-    for upload_file in files:
+
+    results: list[UploadResultItem] = []
+    for index, upload_file in enumerate(files, start=1):
+        original_filename = upload_file.filename or f"upload-{index}"
         if not is_allowed_upload_filename(upload_file.filename):
-            raise HTTPException(
-                status_code=422,
-                detail=(
-                    f"Unsupported file '{upload_file.filename}'. "
-                    "Only .csv and .xlsx are allowed."
-                ),
+            results.append(
+                UploadResultItem(
+                    filename=original_filename,
+                    status="FAILED_UPLOAD",
+                    message="Only .csv and .xlsx files are supported.",
+                )
             )
+            await upload_file.close()
+            continue
 
-    batch = db.scalar(
-        select(UploadBatch).where(
-            UploadBatch.project_id == project_id,
-            UploadBatch.month_key.is_(resolved_month_key)
-            if resolved_month_key is None
-            else UploadBatch.month_key == resolved_month_key,
-            UploadBatch.batch_name == batch_name_value,
+        per_file_batch_name = unique_upload_batch_name(
+            db,
+            project_id,
+            build_per_file_batch_name(original_filename, base_batch_name),
         )
-    )
-    if batch is not None and batch.status in HIDDEN_STATUSES:
-        batch = None
 
-    if batch is None:
-        batch = UploadBatch(
-            project_id=project_id,
-            month_key=resolved_month_key,
-            period_type=normalized_period_type,
-            snapshot_date=resolved_snapshot_date,
-            batch_name=batch_name_value,
-            source_system=source_system,
-            status=BATCH_STATUS_UPLOADED,
-            uploaded_by=uploaded_by,
-        )
-        db.add(batch)
-        db.flush()
+        saved_path: Path | None = None
+        try:
+            batch = UploadBatch(
+                project_id=project_id,
+                batch_name=per_file_batch_name,
+                source_system=source_system,
+                status=BATCH_STATUS_UPLOADED,
+                uploaded_by=uploaded_by,
+            )
+            db.add(batch)
+            db.flush()
 
-    saved_files: list[UploadedFile] = []
-    for upload_file in files:
-        saved = await save_upload_file(batch.id, upload_file)
-        uploaded_file = UploadedFile(
-            upload_batch_id=batch.id,
-            project_id=project_id,
-            ticket_type=normalized_ticket_type,
-            original_filename=saved.original_filename,
-            saved_filename=saved.saved_filename,
-            storage_path=str(saved.storage_path),
-            content_type=saved.content_type,
-            size_bytes=saved.size_bytes,
-            checksum_sha256=saved.checksum_sha256,
-            status="stored",
-        )
-        db.add(uploaded_file)
-        saved_files.append(uploaded_file)
+            saved = await save_upload_file(batch.id, upload_file)
+            saved_path = saved.storage_path
+            uploaded_file = UploadedFile(
+                upload_batch_id=batch.id,
+                project_id=project_id,
+                ticket_type=normalized_ticket_type,
+                original_filename=saved.original_filename,
+                saved_filename=saved.saved_filename,
+                storage_path=str(saved.storage_path),
+                content_type=saved.content_type,
+                size_bytes=saved.size_bytes,
+                checksum_sha256=saved.checksum_sha256,
+                status="stored",
+            )
+            db.add(uploaded_file)
+            db.flush()
 
-    batch.file_count = int(
-        db.scalar(
-            select(func.count(UploadedFile.id)).where(UploadedFile.upload_batch_id == batch.id)
-        )
-        or 0
-    ) + len(saved_files)
-    batch.total_size_bytes = (batch.total_size_bytes or 0) + sum(
-        f.size_bytes for f in saved_files
-    )
-    batch.status = BATCH_STATUS_UPLOADED
-    db.commit()
-    db.refresh(batch)
+            batch.file_count = 1
+            batch.total_size_bytes = saved.size_bytes
+            db.commit()
 
-    return UploadCreateResponse(
-        batch=_build_batch_response(db, batch),
-        files=[UploadedFileResponse.model_validate(f) for f in saved_files],
+            results.append(
+                UploadResultItem(
+                    filename=saved.original_filename,
+                    status="UPLOADED",
+                    upload_batch_id=batch.id,
+                    uploaded_file_id=uploaded_file.id,
+                    batch_name=per_file_batch_name,
+                    size_bytes=saved.size_bytes,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - report per-file failure, continue
+            db.rollback()
+            if saved_path is not None:
+                saved_path.unlink(missing_ok=True)
+            results.append(
+                UploadResultItem(
+                    filename=original_filename,
+                    status="FAILED_UPLOAD",
+                    message=f"Upload failed: {exc}",
+                )
+            )
+        finally:
+            await upload_file.close()
+
+    files_uploaded = sum(1 for result in results if result.status == "UPLOADED")
+    return UploadResponse(
+        project_id=project_id,
+        ticket_type=normalized_ticket_type,
+        files=results,
+        files_selected=len(files),
+        files_uploaded=files_uploaded,
+        files_failed=len(files) - files_uploaded,
     )
 
 

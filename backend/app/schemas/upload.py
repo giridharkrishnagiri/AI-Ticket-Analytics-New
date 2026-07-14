@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import datetime
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict
@@ -30,9 +30,6 @@ class UploadBatchResponse(BaseModel):
 
     id: UUID
     project_id: UUID
-    month_key: str | None
-    period_type: str
-    snapshot_date: date | None
     batch_name: str
     source_system: str | None
     status: str
@@ -50,9 +47,23 @@ class UploadBatchResponse(BaseModel):
     updated_at: datetime
 
 
-class UploadCreateResponse(BaseModel):
-    batch: UploadBatchResponse
-    files: list[UploadedFileResponse]
+class UploadResultItem(BaseModel):
+    filename: str
+    status: str  # "UPLOADED" | "FAILED_UPLOAD"
+    upload_batch_id: UUID | None = None
+    uploaded_file_id: UUID | None = None
+    batch_name: str | None = None
+    size_bytes: int | None = None
+    message: str | None = None
+
+
+class UploadResponse(BaseModel):
+    project_id: UUID
+    ticket_type: str
+    files: list[UploadResultItem]
+    files_selected: int
+    files_uploaded: int
+    files_failed: int
 
 
 class IngestionJobResponse(BaseModel):
