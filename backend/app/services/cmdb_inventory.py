@@ -1,37 +1,44 @@
 """CMDB / Application Inventory loading service.
 
-File format: two-row header xlsx.
+Two separate upload paths:
+  1. CMDB xlsx (two-row header) → application_inventory_items only.
+     Does NOT touch assignment_group_scope, scope flags, or ticket enrichment.
+  2. Assignment Group Scope file (single-header xlsx/csv) →
+     assignment_group_scope only.
+
+Manual action functions (called explicitly by the user via the UI):
+  - apply_scope_flags (in normalization.py)
+  - enrich_tickets_from_cmdb (this module)
+
+CMDB file format (xlsx)
+-----------------------
   Row 0  → column numbers (1, 2 … 140) — skipped
-  Row 1  → actual column names used as keys
+  Row 1  → actual column names
   Row 2+ → data
 
-Processing steps
-----------------
-1. Parse rows, map CMDB column names → internal field names.
-2. Wipe application_inventory_items for the project; bulk-insert fresh CI rows
-   (skipping rows whose Business Service CI Name is blank).
-3. Upsert assignment_group_scope from unique Support-group values.
-4. apply_scope_flags  → updates tickets.is_in_scope from the group scope table.
-5. enrich_tickets_from_cmdb → links tickets to CIs and denormalizes CI fields.
+Assignment Group Scope file format (xlsx or csv)
+-------------------------------------------------
+  Row 0  → header: Assignment Group | Functional Track | In Scope
+  Row 1+ → data  (In Scope: "Yes" / "No")
 """
 from __future__ import annotations
 
+import csv
 from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
-from openpyxl import load_workbook
+from openpyxl import Workbook, load_workbook
 from sqlalchemy import delete, func, insert, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
-from app.models import ApplicationInventoryItem, AssignmentGroupScope, Project, Ticket
+from app.models import ApplicationInventoryItem, AssignmentGroupScope, Ticket
 from app.services.mapping import normalize_match_key
-from app.services.normalization import apply_scope_flags
 
-# ── column mapping ────────────────────────────────────────────────────────────
-# Maps the actual column header text in the CMDB xlsx → internal field name.
+# ── CMDB column map ────────────────────────────────────────────────────────────
 _CI_COLUMN_MAP: dict[str, str] = {
     "Business Service CI Name": "business_service_ci_name",
     "Business criticality": "business_critical",
@@ -44,10 +51,9 @@ _CI_COLUMN_MAP: dict[str, str] = {
     "Support group": "assignment_group",
     "Supported By Vendor": "supported_by_vendor",
     "Subcategory": "sap_non_sap",
-    "In Scope / Out of Scope": "scope_value",
 }
 
-# CI-level fields to denormalize onto tickets rows (must match both model column names)
+# CI fields to denormalize onto tickets (column names must match both models)
 _DENORM_FIELDS: tuple[str, ...] = (
     "business_service_ci_name",
     "functional_track",
@@ -61,23 +67,35 @@ _DENORM_FIELDS: tuple[str, ...] = (
     "business_critical",
 )
 
+# ── result types ───────────────────────────────────────────────────────────────
 
-# ── result dataclass ──────────────────────────────────────────────────────────
 @dataclass
-class CmdbLoadResult:
+class CiLoadResult:
     ci_rows_loaded: int
     ci_rows_skipped_blank: int
+    source_filename: str
+    sheet_name: str | None
+
+
+@dataclass
+class ScopeLoadResult:
     groups_loaded: int
     groups_in_scope: int
     groups_out_of_scope: int
+    groups_skipped_blank: int
+    source_filename: str
+
+
+@dataclass
+class EnrichResult:
     tickets_enriched: int
     tickets_in_scope: int
     tickets_out_of_scope: int
     total_tickets: int
-    scope_counts: dict[str, int] = field(default_factory=dict)
 
 
-# ── parsing helpers ───────────────────────────────────────────────────────────
+# ── helpers ────────────────────────────────────────────────────────────────────
+
 def _str_or_none(value: Any) -> str | None:
     if value is None:
         return None
@@ -93,24 +111,10 @@ def _to_json_safe(value: Any) -> Any:
     return str(value)
 
 
-def _parse_scope_status(raw: Any) -> str:
-    """Normalise 'In scope' / 'Out of scope' to 'in_scope' / 'out_of_scope'."""
-    if raw is None:
-        return "unknown"
-    s = str(raw).strip().lower()
-    if s == "in scope":
-        return "in_scope"
-    if s == "out of scope":
-        return "out_of_scope"
-    return "unknown"
+# ── CMDB xlsx reader ──────────────────────────────────────────────────────────
 
-
-# ── file reader ───────────────────────────────────────────────────────────────
 def iter_cmdb_rows(path: Path, sheet_name: str | None = None) -> list[dict[str, Any]]:
-    """Return list of dicts keyed by actual column names (row 1 of the workbook).
-
-    Row 0 contains column numbers (1, 2 … 140) and is skipped.
-    """
+    """Parse CMDB xlsx (two-row header: row 0 = col numbers, row 1 = col names)."""
     wb = load_workbook(path, read_only=True, data_only=True)
     try:
         if sheet_name and sheet_name in wb.sheetnames:
@@ -124,20 +128,17 @@ def iter_cmdb_rows(path: Path, sheet_name: str | None = None) -> list[dict[str, 
     if len(all_rows) < 2:
         return []
 
-    # row 0 = column numbers → skip; row 1 = actual headers
-    raw_headers = all_rows[1]
+    raw_headers = all_rows[1]  # row 1 = actual column names
     headers = [
         str(h).strip() if h is not None else f"_col_{i}"
         for i, h in enumerate(raw_headers)
     ]
 
     result: list[dict[str, Any]] = []
-    for row in all_rows[2:]:
+    for row in all_rows[2:]:  # data starts at row 2
         if all(v is None for v in row):
             continue
-        result.append(
-            {headers[i]: (row[i] if i < len(row) else None) for i in range(len(headers))}
-        )
+        result.append({headers[i]: (row[i] if i < len(row) else None) for i in range(len(headers))})
     return result
 
 
@@ -149,18 +150,16 @@ def list_cmdb_sheets(path: Path) -> list[str]:
         wb.close()
 
 
-# ── main loader ───────────────────────────────────────────────────────────────
-def load_cmdb_into_db(
+# ── CMDB CI loader ─────────────────────────────────────────────────────────────
+
+def load_application_inventory(
     db: Session,
     project_id: UUID,
-    client_id: UUID,
     cmdb_rows: list[dict[str, Any]],
     source_filename: str,
     sheet_name: str | None = None,
-) -> CmdbLoadResult:
-    """Full reload: wipe CIs, upsert groups, apply scope, enrich tickets."""
-
-    # 1. Clear existing CI rows for this project (full reload semantics)
+) -> CiLoadResult:
+    """Wipe and reload application_inventory_items. Does not touch scope or tickets."""
     db.execute(
         delete(ApplicationInventoryItem).where(
             ApplicationInventoryItem.project_id == project_id
@@ -168,142 +167,216 @@ def load_cmdb_into_db(
     )
     db.flush()
 
-    # 2. Process CMDB rows
-    # group_key → group metadata dict (first seen wins for scope/functional_track)
-    group_scope: dict[str, dict[str, Any]] = {}
     ci_insert_rows: list[dict[str, Any]] = []
     ci_rows_skipped = 0
-    seen_ci_keys: set[str] = set()
 
     for file_row_num, raw_row in enumerate(cmdb_rows, start=3):
-        # map CMDB column → internal field
         mapped: dict[str, Any] = {
             field_name: _str_or_none(raw_row.get(cmdb_col))
             for cmdb_col, field_name in _CI_COLUMN_MAP.items()
         }
-        scope_status = _parse_scope_status(raw_row.get("In Scope / Out of Scope"))
-        mapped["scope_status"] = scope_status
 
-        # assignment_group_scope: accumulate one entry per unique support group
-        support_group = mapped.get("assignment_group")
-        if support_group:
-            group_key = normalize_match_key(support_group)
-            if group_key not in group_scope:
-                group_scope[group_key] = {
-                    "assignment_group": support_group,
-                    "assignment_group_key": group_key,
-                    "is_in_scope": scope_status == "in_scope",
-                    "functional_track": mapped.get("functional_track"),
-                    "source": "cmdb",
-                    "source_filename": source_filename,
-                }
-
-        # application_inventory_items: only for non-blank CI name
         ci_name = mapped.get("business_service_ci_name")
         if not ci_name:
-            ci_rows_skipped += 1
-            continue
-
-        ci_key = ci_name.lower().strip()
-        if ci_key in seen_ci_keys:
-            continue  # dedup within file
-        seen_ci_keys.add(ci_key)
+            ci_rows_skipped += 1  # tracked but still inserted
 
         cmdb_payload = {k: _to_json_safe(v) for k, v in raw_row.items()}
+        support_group = mapped.get("assignment_group")
 
-        ci_insert_rows.append(
-            {
-                "id": uuid4(),
-                "project_id": project_id,
-                "business_service_ci_name": ci_name,
-                "business_critical": mapped.get("business_critical"),
-                "support_lead": mapped.get("support_lead"),
-                "ams_owner": mapped.get("ams_owner"),
-                "functional_track": mapped.get("functional_track"),
-                "parent_application_name": mapped.get("parent_application_name"),
-                "service_type": mapped.get("service_type"),
-                "service_entitlement": mapped.get("service_entitlement"),
-                "assignment_group": support_group,
-                "supported_by_vendor": mapped.get("supported_by_vendor"),
-                "sap_non_sap": mapped.get("sap_non_sap"),
-                "scope_status": scope_status,
-                "is_current": True,
-                "source_filename": source_filename,
-                "source_sheet_name": sheet_name,
-                "source_row_number": file_row_num,
-                "cmdb_payload": cmdb_payload,
-            }
-        )
+        ci_insert_rows.append({
+            "id": uuid4(),
+            "project_id": project_id,
+            "business_service_ci_name": ci_name,
+            "business_critical": mapped.get("business_critical"),
+            "support_lead": mapped.get("support_lead"),
+            "ams_owner": mapped.get("ams_owner"),
+            "functional_track": mapped.get("functional_track"),
+            "parent_application_name": mapped.get("parent_application_name"),
+            "service_type": mapped.get("service_type"),
+            "service_entitlement": mapped.get("service_entitlement"),
+            "assignment_group": support_group,
+            "supported_by_vendor": mapped.get("supported_by_vendor"),
+            "sap_non_sap": mapped.get("sap_non_sap"),
+            "scope_status": "unknown",
+            "is_current": True,
+            "source_filename": source_filename,
+            "source_sheet_name": sheet_name,
+            "source_row_number": file_row_num,
+            "cmdb_payload": cmdb_payload,
+        })
 
-    # 3. Bulk-insert CI rows
     if ci_insert_rows:
         db.execute(insert(ApplicationInventoryItem), ci_insert_rows)
+    db.commit()
 
-    # 4. Upsert assignment_group_scope
-    for gdata in group_scope.values():
+    return CiLoadResult(
+        ci_rows_loaded=len(ci_insert_rows),
+        ci_rows_skipped_blank=ci_rows_skipped,
+        source_filename=source_filename,
+        sheet_name=sheet_name,
+    )
+
+
+# ── Scope file reader ──────────────────────────────────────────────────────────
+
+_SCOPE_COL_ALIASES = {
+    "assignment group": "assignment_group",
+    "support group": "assignment_group",
+    "assignmentgroup": "assignment_group",
+    "supportgroup": "assignment_group",
+    "functional track": "functional_track",
+    "functionaltrack": "functional_track",
+    "track": "functional_track",
+    "in scope": "in_scope",
+    "inscope": "in_scope",
+    "scope": "in_scope",
+}
+
+
+def _normalize_col(raw: str) -> str:
+    return raw.strip().lower().replace("_", " ").replace("-", " ")
+
+
+def _parse_in_scope(value: Any) -> bool:
+    if value is None:
+        return False
+    s = str(value).strip().lower()
+    return s in {"yes", "y", "true", "1", "in scope", "inscope"}
+
+
+def parse_scope_file_rows(path: Path) -> list[dict[str, Any]]:
+    """Read Assignment Group Scope file (single-header xlsx or csv).
+
+    Expected columns (case-insensitive):
+      - Assignment Group / Support Group
+      - Functional Track
+      - In Scope  (Yes / No)
+
+    Returns list of dicts with keys: assignment_group, functional_track, in_scope.
+    """
+    ext = path.suffix.lower()
+    raw_rows: list[dict[str, Any]] = []
+
+    if ext == ".csv":
+        for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+            try:
+                with path.open("r", encoding=encoding, newline="") as f:
+                    reader = csv.DictReader(f)
+                    raw_rows = [dict(row) for row in reader]
+                break
+            except UnicodeDecodeError:
+                continue
+    elif ext == ".xlsx":
+        wb = load_workbook(path, read_only=True, data_only=True)
+        try:
+            ws = wb.worksheets[0]
+            all_rows = list(ws.iter_rows(values_only=True))
+        finally:
+            wb.close()
+        if len(all_rows) < 1:
+            return []
+        headers = [str(h).strip() if h is not None else f"_col_{i}" for i, h in enumerate(all_rows[0])]
+        for row in all_rows[1:]:
+            if all(v is None for v in row):
+                continue
+            raw_rows.append({headers[i]: (row[i] if i < len(row) else None) for i in range(len(headers))})
+    else:
+        raise ValueError(f"Unsupported scope file extension: {ext}")
+
+    # Map column names → canonical keys
+    result: list[dict[str, Any]] = []
+    for raw in raw_rows:
+        mapped: dict[str, Any] = {}
+        for col_name, value in raw.items():
+            canonical = _SCOPE_COL_ALIASES.get(_normalize_col(col_name))
+            if canonical:
+                mapped[canonical] = value
+        result.append(mapped)
+    return result
+
+
+# ── Assignment Group Scope loader ─────────────────────────────────────────────
+
+def load_assignment_group_scope(
+    db: Session,
+    project_id: UUID,
+    client_id: UUID,
+    scope_rows: list[dict[str, Any]],
+    source_filename: str,
+) -> ScopeLoadResult:
+    """Upsert assignment_group_scope from scope file rows. Does not touch tickets."""
+    groups_loaded = 0
+    groups_in_scope = 0
+    groups_out_of_scope = 0
+    groups_skipped = 0
+    seen_keys: set[str] = set()
+
+    for raw in scope_rows:
+        assignment_group = _str_or_none(raw.get("assignment_group"))
+        if not assignment_group:
+            groups_skipped += 1
+            continue
+
+        group_key = normalize_match_key(assignment_group)
+        if group_key in seen_keys:
+            continue
+        seen_keys.add(group_key)
+
+        functional_track = _str_or_none(raw.get("functional_track"))
+        is_in_scope = _parse_in_scope(raw.get("in_scope"))
+
         db.execute(
             pg_insert(AssignmentGroupScope)
             .values(
                 id=uuid4(),
                 client_id=client_id,
                 project_id=project_id,
-                assignment_group=gdata["assignment_group"],
-                assignment_group_key=gdata["assignment_group_key"],
-                is_in_scope=gdata["is_in_scope"],
-                functional_track=gdata["functional_track"],
-                source=gdata["source"],
-                source_filename=gdata["source_filename"],
+                assignment_group=assignment_group,
+                assignment_group_key=group_key,
+                is_in_scope=is_in_scope,
+                functional_track=functional_track,
+                source="cmdb",
+                source_filename=source_filename,
             )
             .on_conflict_do_update(
                 index_elements=["project_id", "assignment_group_key"],
                 set_={
-                    "assignment_group": gdata["assignment_group"],
-                    "is_in_scope": gdata["is_in_scope"],
-                    "functional_track": gdata["functional_track"],
-                    "source": gdata["source"],
-                    "source_filename": gdata["source_filename"],
+                    "assignment_group": assignment_group,
+                    "is_in_scope": is_in_scope,
+                    "functional_track": functional_track,
+                    "source": "cmdb",
+                    "source_filename": source_filename,
                 },
             )
         )
 
+        groups_loaded += 1
+        if is_in_scope:
+            groups_in_scope += 1
+        else:
+            groups_out_of_scope += 1
+
     db.commit()
 
-    # 5. Apply scope flags (is_in_scope on tickets)
-    scope_counts = apply_scope_flags(db, project_id)
-
-    # 6. Enrich tickets with CI-level denormalized fields
-    tickets_enriched = _enrich_tickets_from_cmdb(db, project_id)
-
-    in_scope_groups = sum(1 for g in group_scope.values() if g["is_in_scope"])
-
-    total_tickets = int(
-        db.scalar(
-            select(func.count(Ticket.id)).where(Ticket.project_id == project_id)
-        )
-        or 0
-    )
-
-    return CmdbLoadResult(
-        ci_rows_loaded=len(ci_insert_rows),
-        ci_rows_skipped_blank=ci_rows_skipped,
-        groups_loaded=len(group_scope),
-        groups_in_scope=in_scope_groups,
-        groups_out_of_scope=len(group_scope) - in_scope_groups,
-        tickets_enriched=tickets_enriched,
-        tickets_in_scope=scope_counts["in_scope"],
-        tickets_out_of_scope=scope_counts["out_of_scope"],
-        total_tickets=total_tickets,
-        scope_counts=scope_counts,
+    return ScopeLoadResult(
+        groups_loaded=groups_loaded,
+        groups_in_scope=groups_in_scope,
+        groups_out_of_scope=groups_out_of_scope,
+        groups_skipped_blank=groups_skipped,
+        source_filename=source_filename,
     )
 
 
-# ── ticket enrichment ─────────────────────────────────────────────────────────
-def _enrich_tickets_from_cmdb(db: Session, project_id: UUID) -> int:
-    """Link tickets to their CI row and copy denormalized fields.
+# ── Ticket enrichment (manual, called explicitly) ────────────────────────────
 
-    Match condition: lower(trim(tickets.business_service))
-                   = lower(trim(application_inventory_items.business_service_ci_name))
+def enrich_tickets_from_cmdb(db: Session, project_id: UUID) -> EnrichResult:
+    """Copy CI-level fields from application_inventory_items onto matched tickets.
+
+    Match: lower(trim(tickets.business_service))
+         = lower(trim(application_inventory_items.business_service_ci_name))
+
     Skips tickets where business_service is NULL or blank.
+    Also sets tickets.application_inventory_id (FK).
     """
     set_parts = ", ".join(f"{col} = ci.{col}" for col in _DENORM_FIELDS)
     result = db.execute(
@@ -320,10 +393,29 @@ def _enrich_tickets_from_cmdb(db: Session, project_id: UUID) -> int:
         {"p": str(project_id)},
     )
     db.commit()
-    return result.rowcount if result.rowcount != -1 else 0
+
+    enriched = result.rowcount if result.rowcount != -1 else 0
+    in_scope = int(
+        db.scalar(
+            select(func.count(Ticket.id)).where(
+                Ticket.project_id == project_id, Ticket.is_in_scope.is_(True)
+            )
+        )
+        or 0
+    )
+    total = int(
+        db.scalar(select(func.count(Ticket.id)).where(Ticket.project_id == project_id)) or 0
+    )
+    return EnrichResult(
+        tickets_enriched=enriched,
+        tickets_in_scope=in_scope,
+        tickets_out_of_scope=total - in_scope,
+        total_tickets=total,
+    )
 
 
-# ── summary helper ────────────────────────────────────────────────────────────
+# ── Summary ────────────────────────────────────────────────────────────────────
+
 def get_inventory_summary(db: Session, project_id: UUID) -> dict[str, Any]:
     total_ci = int(
         db.scalar(
@@ -362,15 +454,13 @@ def get_inventory_summary(db: Session, project_id: UUID) -> dict[str, Any]:
     tickets_in_scope = int(
         db.scalar(
             select(func.count(Ticket.id)).where(
-                Ticket.project_id == project_id,
-                Ticket.is_in_scope.is_(True),
+                Ticket.project_id == project_id, Ticket.is_in_scope.is_(True)
             )
         )
         or 0
     )
     total_tickets = int(
-        db.scalar(select(func.count(Ticket.id)).where(Ticket.project_id == project_id))
-        or 0
+        db.scalar(select(func.count(Ticket.id)).where(Ticket.project_id == project_id)) or 0
     )
     return {
         "total_ci": total_ci,
@@ -382,3 +472,18 @@ def get_inventory_summary(db: Session, project_id: UUID) -> dict[str, Any]:
         "tickets_out_of_scope": total_tickets - tickets_in_scope,
         "total_tickets": total_tickets,
     }
+
+
+# ── Scope template generator ───────────────────────────────────────────────────
+
+def generate_scope_template_xlsx() -> bytes:
+    """Generate a minimal xlsx template for the Assignment Group Scope file."""
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Assignment Group Scope"
+    ws.append(["Assignment Group", "Functional Track", "In Scope"])
+    ws.append(["Example Group Name", "Enterprise Apps & RPA", "Yes"])
+    ws.append(["Another Group", "SAP", "No"])
+    buf = BytesIO()
+    wb.save(buf)
+    return buf.getvalue()

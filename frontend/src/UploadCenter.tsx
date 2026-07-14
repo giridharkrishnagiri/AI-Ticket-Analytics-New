@@ -2,10 +2,17 @@ import { useCallback, useEffect, useState } from "react";
 
 import type { ProjectOption } from "./api/projects";
 import {
+  applyScope,
+  enrichTickets,
   getInventorySummary,
+  scopeTemplateUrl,
   uploadCmdb,
-  type CmdbLoadResponse,
+  uploadScopeFile,
+  type ApplyScopeResponse,
+  type CiLoadResponse,
+  type EnrichResponse,
   type InventorySummary,
+  type ScopeLoadResponse,
 } from "./api/inventory";
 import {
   archiveBatch,
@@ -83,7 +90,20 @@ function UploadCenter() {
   const [cmdbFile, setCmdbFile] = useState<File | null>(null);
   const [cmdbFileKey, setCmdbFileKey] = useState(0);
   const [isCmdbUploading, setIsCmdbUploading] = useState(false);
-  const [cmdbResult, setCmdbResult] = useState<CmdbLoadResponse | null>(null);
+  const [cmdbResult, setCmdbResult] = useState<CiLoadResponse | null>(null);
+
+  // Scope file state
+  const [scopeFile, setScopeFile] = useState<File | null>(null);
+  const [scopeFileKey, setScopeFileKey] = useState(0);
+  const [isScopeUploading, setIsScopeUploading] = useState(false);
+  const [scopeResult, setScopeResult] = useState<ScopeLoadResponse | null>(null);
+
+  // Apply scope / enrich state
+  const [isApplyingScope, setIsApplyingScope] = useState(false);
+  const [applyScopeResult, setApplyScopeResult] = useState<ApplyScopeResponse | null>(null);
+  const [isEnriching, setIsEnriching] = useState(false);
+  const [enrichResult, setEnrichResult] = useState<EnrichResponse | null>(null);
+
   const [inventorySummary, setInventorySummary] = useState<InventorySummary | null>(null);
 
   const refreshInventorySummary = useCallback(async () => {
@@ -261,16 +281,100 @@ function UploadCenter() {
       setCmdbFileKey((k) => k + 1);
       await refreshInventorySummary();
       setMessage(
-        `CMDB loaded: ${result.ci_rows_loaded.toLocaleString()} CIs, ` +
-          `${result.groups_loaded.toLocaleString()} groups ` +
-          `(${result.groups_in_scope.toLocaleString()} in-scope). ` +
-          `${result.tickets_enriched.toLocaleString()} tickets enriched, ` +
-          `${result.tickets_in_scope.toLocaleString()} now in scope.`
+        `CMDB loaded: ${result.ci_rows_loaded.toLocaleString()} CIs` +
+          (result.ci_rows_skipped_blank > 0
+            ? ` (${result.ci_rows_skipped_blank.toLocaleString()} with blank CI name)`
+            : "") +
+          `. Upload the Assignment Group Scope file next.`
       );
     } catch (requestError) {
       setError(requestError instanceof Error ? requestError.message : "CMDB upload failed");
     } finally {
       setIsCmdbUploading(false);
+    }
+  }
+
+  async function handleScopeUpload() {
+    setError(null);
+    setMessage(null);
+    if (!projectId.trim()) {
+      setError("Select a customer / project first.");
+      return;
+    }
+    if (!scopeFile) {
+      setError("Select a scope file (.xlsx or .csv).");
+      return;
+    }
+    const formData = new FormData();
+    formData.append("project_id", projectId.trim());
+    formData.append("file", scopeFile);
+
+    setIsScopeUploading(true);
+    setScopeResult(null);
+    try {
+      const result = await uploadScopeFile(formData);
+      setScopeResult(result);
+      setScopeFile(null);
+      setScopeFileKey((k) => k + 1);
+      await refreshInventorySummary();
+      setMessage(
+        `Scope loaded: ${result.groups_loaded.toLocaleString()} groups ` +
+          `(${result.groups_in_scope.toLocaleString()} in-scope, ` +
+          `${result.groups_out_of_scope.toLocaleString()} out-of-scope). ` +
+          `Run "Apply Scope" to propagate to tickets.`
+      );
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Scope upload failed");
+    } finally {
+      setIsScopeUploading(false);
+    }
+  }
+
+  async function handleApplyScope() {
+    setError(null);
+    setMessage(null);
+    if (!projectId.trim()) {
+      setError("Select a customer / project first.");
+      return;
+    }
+    setIsApplyingScope(true);
+    setApplyScopeResult(null);
+    try {
+      const result = await applyScope(projectId.trim());
+      setApplyScopeResult(result);
+      await refreshInventorySummary();
+      setMessage(
+        `Scope applied: ${result.in_scope.toLocaleString()} tickets in-scope, ` +
+          `${result.out_of_scope.toLocaleString()} out-of-scope.`
+      );
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Apply scope failed");
+    } finally {
+      setIsApplyingScope(false);
+    }
+  }
+
+  async function handleEnrichTickets() {
+    setError(null);
+    setMessage(null);
+    if (!projectId.trim()) {
+      setError("Select a customer / project first.");
+      return;
+    }
+    setIsEnriching(true);
+    setEnrichResult(null);
+    try {
+      const result = await enrichTickets(projectId.trim());
+      setEnrichResult(result);
+      await refreshInventorySummary();
+      setMessage(
+        `Enriched ${result.tickets_enriched.toLocaleString()} tickets from CMDB. ` +
+          `${result.tickets_in_scope.toLocaleString()} currently in-scope.`
+      );
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Enrichment failed");
+    } finally {
+      setIsEnriching(false);
     }
   }
 
@@ -438,12 +542,17 @@ function UploadCenter() {
           </div>
         </div>
 
-        {inventorySummary && inventorySummary.total_ci > 0 ? (
-          <div className="summary-block">
+        {inventorySummary && (inventorySummary.total_ci > 0 || inventorySummary.total_groups > 0) ? (
+          <div className="summary-block" style={{ marginBottom: 20 }}>
+            <p className="label" style={{ marginBottom: 8 }}>Current Status</p>
             <div className="summary-grid">
               <div className="info-card">
                 <p className="label">CIs Loaded</p>
                 <strong>{inventorySummary.total_ci.toLocaleString()}</strong>
+              </div>
+              <div className="info-card">
+                <p className="label">Scope Groups</p>
+                <strong>{inventorySummary.total_groups.toLocaleString()}</strong>
               </div>
               <div className="info-card">
                 <p className="label">In-Scope Groups</p>
@@ -461,71 +570,155 @@ function UploadCenter() {
                 <p className="label">In-Scope Tickets</p>
                 <strong>{inventorySummary.tickets_in_scope.toLocaleString()}</strong>
               </div>
-              <div className="info-card">
-                <p className="label">Out-of-Scope Tickets</p>
-                <strong>{inventorySummary.tickets_out_of_scope.toLocaleString()}</strong>
-              </div>
             </div>
           </div>
         ) : null}
 
-        <div className="form-grid">
-          <label className="field">
-            <span>CMDB / App Inventory File (.xlsx)</span>
-            <input
-              key={cmdbFileKey}
-              type="file"
-              accept=".xlsx"
-              onChange={(e) => setCmdbFile(e.target.files?.[0] ?? null)}
-            />
-            <span className="helper-text">
-              Two-row header format: row 1 = column numbers, row 2 = column names.
-              Sheet "CMDB CI Dump" will be used automatically.
-            </span>
-          </label>
-        </div>
-
-        <div className="action-row">
-          <button
-            className="primary-button"
-            type="button"
-            onClick={() => void handleCmdbUpload()}
-            disabled={isCmdbUploading || !cmdbFile || !projectId.trim()}
-          >
-            {isCmdbUploading ? "Processing…" : "Upload & Process CMDB"}
-          </button>
-        </div>
-
-        {cmdbResult ? (
-          <div className="summary-block">
-            <div className="summary-grid">
+        {/* Step 1: Upload CMDB */}
+        <div style={{ borderTop: "1px solid var(--border)", paddingTop: 16, marginBottom: 20 }}>
+          <p className="label" style={{ marginBottom: 10 }}>Step 1 — Upload CMDB / App Inventory</p>
+          <div className="form-grid">
+            <label className="field">
+              <span>CMDB File (.xlsx)</span>
+              <input
+                key={cmdbFileKey}
+                type="file"
+                accept=".xlsx"
+                onChange={(e) => setCmdbFile(e.target.files?.[0] ?? null)}
+              />
+              <span className="helper-text">
+                Two-row header: row 1 = column numbers, row 2 = column names.
+              </span>
+            </label>
+          </div>
+          <div className="action-row">
+            <button
+              className="primary-button"
+              type="button"
+              onClick={() => void handleCmdbUpload()}
+              disabled={isCmdbUploading || !cmdbFile || !projectId.trim()}
+            >
+              {isCmdbUploading ? "Processing…" : "Upload CMDB"}
+            </button>
+            {!projectId.trim() ? (
+              <span className="helper-text" style={{ alignSelf: "center" }}>
+                Select a customer / project at the top of the page first.
+              </span>
+            ) : null}
+          </div>
+          {cmdbResult ? (
+            <div className="summary-grid" style={{ marginTop: 12 }}>
               <div className="info-card">
                 <p className="label">CIs Loaded</p>
                 <strong>{cmdbResult.ci_rows_loaded.toLocaleString()}</strong>
               </div>
               <div className="info-card">
-                <p className="label">CIs Skipped (blank)</p>
+                <p className="label">With Blank CI Name</p>
                 <strong>{cmdbResult.ci_rows_skipped_blank.toLocaleString()}</strong>
               </div>
+            </div>
+          ) : null}
+        </div>
+
+        {/* Step 2: Upload Assignment Group Scope */}
+        <div style={{ borderTop: "1px solid var(--border)", paddingTop: 16, marginBottom: 20 }}>
+          <p className="label" style={{ marginBottom: 10 }}>Step 2 — Upload Assignment Group Scope</p>
+          <div className="form-grid">
+            <label className="field">
+              <span>Scope File (.xlsx or .csv)</span>
+              <input
+                key={scopeFileKey}
+                type="file"
+                accept=".xlsx,.csv"
+                onChange={(e) => setScopeFile(e.target.files?.[0] ?? null)}
+              />
+              <span className="helper-text">
+                Columns: Assignment Group | Functional Track | In Scope (Yes / No).{" "}
+                <a href={scopeTemplateUrl} download className="link-button" style={{ padding: 0 }}>
+                  Download template
+                </a>
+              </span>
+            </label>
+          </div>
+          <div className="action-row">
+            <button
+              className="primary-button"
+              type="button"
+              onClick={() => void handleScopeUpload()}
+              disabled={isScopeUploading || !scopeFile || !projectId.trim()}
+            >
+              {isScopeUploading ? "Processing…" : "Upload Scope"}
+            </button>
+          </div>
+          {scopeResult ? (
+            <div className="summary-grid" style={{ marginTop: 12 }}>
               <div className="info-card">
-                <p className="label">Groups</p>
-                <strong>{cmdbResult.groups_loaded.toLocaleString()}</strong>
+                <p className="label">Groups Loaded</p>
+                <strong>{scopeResult.groups_loaded.toLocaleString()}</strong>
               </div>
               <div className="info-card">
-                <p className="label">In-Scope Groups</p>
-                <strong>{cmdbResult.groups_in_scope.toLocaleString()}</strong>
+                <p className="label">In-Scope</p>
+                <strong>{scopeResult.groups_in_scope.toLocaleString()}</strong>
               </div>
               <div className="info-card">
-                <p className="label">Tickets Enriched</p>
-                <strong>{cmdbResult.tickets_enriched.toLocaleString()}</strong>
-              </div>
-              <div className="info-card">
-                <p className="label">In-Scope Tickets</p>
-                <strong>{cmdbResult.tickets_in_scope.toLocaleString()}</strong>
+                <p className="label">Out-of-Scope</p>
+                <strong>{scopeResult.groups_out_of_scope.toLocaleString()}</strong>
               </div>
             </div>
+          ) : null}
+        </div>
+
+        {/* Step 3: Apply Scope & Enrich */}
+        <div style={{ borderTop: "1px solid var(--border)", paddingTop: 16 }}>
+          <p className="label" style={{ marginBottom: 10 }}>Step 3 — Apply Scope &amp; Enrich Tickets</p>
+          <div className="action-row">
+            <button
+              className="primary-button"
+              type="button"
+              onClick={() => void handleApplyScope()}
+              disabled={isApplyingScope || !projectId.trim()}
+            >
+              {isApplyingScope ? "Applying…" : "Apply Scope"}
+            </button>
+            <button
+              className="primary-button"
+              type="button"
+              onClick={() => void handleEnrichTickets()}
+              disabled={isEnriching || !projectId.trim()}
+              style={{ background: "var(--teal)" }}
+            >
+              {isEnriching ? "Enriching…" : "Enrich Tickets from CMDB"}
+            </button>
           </div>
-        ) : null}
+          {applyScopeResult ? (
+            <div className="summary-grid" style={{ marginTop: 12 }}>
+              <div className="info-card">
+                <p className="label">In-Scope Tickets</p>
+                <strong>{applyScopeResult.in_scope.toLocaleString()}</strong>
+              </div>
+              <div className="info-card">
+                <p className="label">Out-of-Scope Tickets</p>
+                <strong>{applyScopeResult.out_of_scope.toLocaleString()}</strong>
+              </div>
+            </div>
+          ) : null}
+          {enrichResult ? (
+            <div className="summary-grid" style={{ marginTop: 12 }}>
+              <div className="info-card">
+                <p className="label">Tickets Enriched</p>
+                <strong>{enrichResult.tickets_enriched.toLocaleString()}</strong>
+              </div>
+              <div className="info-card">
+                <p className="label">In-Scope</p>
+                <strong>{enrichResult.tickets_in_scope.toLocaleString()}</strong>
+              </div>
+              <div className="info-card">
+                <p className="label">Out-of-Scope</p>
+                <strong>{enrichResult.tickets_out_of_scope.toLocaleString()}</strong>
+              </div>
+            </div>
+          ) : null}
+        </div>
       </div>
 
       <div className="panel">
