@@ -1,0 +1,29 @@
+# Python
+backend/.venv/
+backend/.uv-cache/
+backend/__pycache__/
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+
+# Environment files (contain secrets)
+backend/.env
+frontend/.env
+genai_frontend/.env
+
+# Local storage (uploaded source files and generated exports)
+backend/storage/
+
+# Node / frontend
+frontend/node_modules/
+frontend/dist/
+frontend/tsconfig.tsbuildinfo
+genai_frontend/node_modules/
+genai_frontend/dist/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
