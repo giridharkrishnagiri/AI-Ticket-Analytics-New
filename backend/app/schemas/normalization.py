@@ -34,3 +34,14 @@ class ApplyScopeResponse(BaseModel):
     project_id: UUID
     in_scope: int
     out_of_scope: int
+
+
+class ClearTicketsRequest(BaseModel):
+    project_id: UUID
+    ticket_type: str
+
+
+class ClearTicketsResponse(BaseModel):
+    project_id: UUID
+    ticket_type: str
+    tickets_deleted: int

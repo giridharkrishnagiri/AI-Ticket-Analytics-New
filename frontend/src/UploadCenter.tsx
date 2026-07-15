@@ -2,6 +2,12 @@ import { useCallback, useEffect, useState } from "react";
 
 import type { ProjectOption } from "./api/projects";
 import {
+  clearTicketsByType,
+  runNormalization,
+  type ClearTicketsResponse,
+  type NormalizeResponse,
+} from "./api/normalization";
+import {
   applyScope,
   enrichTickets,
   getInventorySummary,
@@ -35,6 +41,14 @@ import {
   type UploadedFile,
   type ValidationSummary,
 } from "./api/uploads";
+import {
+  copyBatchToTarget,
+  getWorkflowStatus,
+  type CopyBatchResponse,
+  type WorkflowStatus,
+} from "./api/mappings";
+import { ColumnMappingPanel } from "./components/ColumnMappingPanel";
+import { WorkflowStepper } from "./components/WorkflowStepper";
 import CustomerSelector from "./CustomerSelector";
 
 const TICKET_TYPES = [
@@ -106,6 +120,13 @@ function UploadCenter() {
 
   const [inventorySummary, setInventorySummary] = useState<InventorySummary | null>(null);
 
+  // Workflow / mapping state
+  const [workflowStatus, setWorkflowStatus] = useState<WorkflowStatus | null>(null);
+  const [isLoadingWorkflow, setIsLoadingWorkflow] = useState(false);
+  const [isCopying, setIsCopying] = useState(false);
+  const [copyResult, setCopyResult] = useState<CopyBatchResponse | null>(null);
+  const [showMappingPanel, setShowMappingPanel] = useState(false);
+
   const refreshInventorySummary = useCallback(async () => {
     if (!projectId.trim()) {
       setInventorySummary(null);
@@ -154,7 +175,11 @@ function UploadCenter() {
     setValidation(null);
     setIntegrity(null);
     setPreview(null);
+    setCopyResult(null);
+    setWorkflowStatus(null);
+    setShowMappingPanel(false);
     void refreshBatchFiles(batchId);
+    void refreshWorkflowStatus(batchId);
   }
 
   async function handleUpload() {
@@ -466,6 +491,39 @@ function UploadCenter() {
     }
   }
 
+  async function refreshWorkflowStatus(batchId: string) {
+    setIsLoadingWorkflow(true);
+    try {
+      setWorkflowStatus(await getWorkflowStatus(batchId));
+    } catch {
+      // non-critical
+    } finally {
+      setIsLoadingWorkflow(false);
+    }
+  }
+
+  async function handleCopyBatch() {
+    if (!selectedBatchId || !projectId.trim()) return;
+    setError(null);
+    setMessage(null);
+    setCopyResult(null);
+    setIsCopying(true);
+    try {
+      const result = await copyBatchToTarget(projectId.trim(), selectedBatchId);
+      setCopyResult(result);
+      setMessage(
+        `Copied ${result.tickets_copied.toLocaleString()} tickets to target ` +
+          `(${result.skipped_no_ticket_number} skipped — no ticket number).`
+      );
+      await refreshWorkflowStatus(selectedBatchId);
+      await refreshBatches();
+    } catch (requestError) {
+      setError(requestError instanceof Error ? requestError.message : "Copy to target failed");
+    } finally {
+      setIsCopying(false);
+    }
+  }
+
   const selectedBatch = batches.find((batch) => batch.id === selectedBatchId) ?? null;
 
   return (
@@ -606,18 +664,6 @@ function UploadCenter() {
               </span>
             ) : null}
           </div>
-          {cmdbResult ? (
-            <div className="summary-grid" style={{ marginTop: 12 }}>
-              <div className="info-card">
-                <p className="label">CIs Loaded</p>
-                <strong>{cmdbResult.ci_rows_loaded.toLocaleString()}</strong>
-              </div>
-              <div className="info-card">
-                <p className="label">With Blank CI Name</p>
-                <strong>{cmdbResult.ci_rows_skipped_blank.toLocaleString()}</strong>
-              </div>
-            </div>
-          ) : null}
         </div>
 
         {/* Step 2: Upload Assignment Group Scope */}
@@ -650,22 +696,6 @@ function UploadCenter() {
               {isScopeUploading ? "Processing…" : "Upload Scope"}
             </button>
           </div>
-          {scopeResult ? (
-            <div className="summary-grid" style={{ marginTop: 12 }}>
-              <div className="info-card">
-                <p className="label">Groups Loaded</p>
-                <strong>{scopeResult.groups_loaded.toLocaleString()}</strong>
-              </div>
-              <div className="info-card">
-                <p className="label">In-Scope</p>
-                <strong>{scopeResult.groups_in_scope.toLocaleString()}</strong>
-              </div>
-              <div className="info-card">
-                <p className="label">Out-of-Scope</p>
-                <strong>{scopeResult.groups_out_of_scope.toLocaleString()}</strong>
-              </div>
-            </div>
-          ) : null}
         </div>
 
         {/* Step 3: Apply Scope & Enrich */}
@@ -690,34 +720,6 @@ function UploadCenter() {
               {isEnriching ? "Enriching…" : "Enrich Tickets from CMDB"}
             </button>
           </div>
-          {applyScopeResult ? (
-            <div className="summary-grid" style={{ marginTop: 12 }}>
-              <div className="info-card">
-                <p className="label">In-Scope Tickets</p>
-                <strong>{applyScopeResult.in_scope.toLocaleString()}</strong>
-              </div>
-              <div className="info-card">
-                <p className="label">Out-of-Scope Tickets</p>
-                <strong>{applyScopeResult.out_of_scope.toLocaleString()}</strong>
-              </div>
-            </div>
-          ) : null}
-          {enrichResult ? (
-            <div className="summary-grid" style={{ marginTop: 12 }}>
-              <div className="info-card">
-                <p className="label">Tickets Enriched</p>
-                <strong>{enrichResult.tickets_enriched.toLocaleString()}</strong>
-              </div>
-              <div className="info-card">
-                <p className="label">In-Scope</p>
-                <strong>{enrichResult.tickets_in_scope.toLocaleString()}</strong>
-              </div>
-              <div className="info-card">
-                <p className="label">Out-of-Scope</p>
-                <strong>{enrichResult.tickets_out_of_scope.toLocaleString()}</strong>
-              </div>
-            </div>
-          ) : null}
         </div>
       </div>
 
@@ -830,6 +832,15 @@ function UploadCenter() {
             </div>
           </div>
 
+          {/* Workflow stepper */}
+          {workflowStatus && !isLoadingWorkflow ? (
+            <div style={{ marginBottom: 24 }}>
+              <WorkflowStepper status={workflowStatus} />
+            </div>
+          ) : isLoadingWorkflow ? (
+            <div className="col-mapping-panel__loading">Loading workflow status…</div>
+          ) : null}
+
           <div className="table-scroll">
             <table className="details-table">
               <thead>
@@ -921,6 +932,50 @@ function UploadCenter() {
                 )}
               </tbody>
             </table>
+          </div>
+          {/* Map Columns + Copy to Target */}
+          <div style={{ borderTop: "1px solid var(--border)", paddingTop: 16, marginTop: 16 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 12 }}>
+              <p className="label" style={{ margin: 0 }}>Map Source to Target Columns</p>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={() => setShowMappingPanel((v) => !v)}
+              >
+                {showMappingPanel ? "Hide Mapping" : "Show / Edit Mapping"}
+              </button>
+            </div>
+
+            {showMappingPanel && selectedBatch.ticket_type ? (
+              <ColumnMappingPanel
+                ticketType={selectedBatch.ticket_type}
+                batchId={selectedBatch.id}
+                onSaved={() =>
+                  selectedBatchId ? void refreshWorkflowStatus(selectedBatchId) : undefined
+                }
+              />
+            ) : showMappingPanel && !selectedBatch.ticket_type ? (
+              <p className="error-text">This batch has no ticket type set — cannot load mapping.</p>
+            ) : null}
+
+            <div className="action-row" style={{ marginTop: 16 }}>
+              <button
+                className="primary-button"
+                type="button"
+                onClick={() => void handleCopyBatch()}
+                disabled={isCopying || !projectId.trim()}
+              >
+                {isCopying ? "Copying…" : "Copy to Target"}
+              </button>
+              {copyResult && (
+                <span className="success-text" style={{ alignSelf: "center" }}>
+                  {copyResult.tickets_copied.toLocaleString()} tickets copied
+                  {copyResult.skipped_no_ticket_number > 0
+                    ? ` (${copyResult.skipped_no_ticket_number} skipped)`
+                    : ""}
+                </span>
+              )}
+            </div>
           </div>
         </div>
       ) : null}

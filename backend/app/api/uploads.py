@@ -5,11 +5,12 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 from app.db.session import get_db
-from app.models import IngestionJob, Project, TicketRawRow, UploadBatch, UploadedFile
+from app.models import IngestionJob, Project, Ticket, TicketRawRow, UploadBatch, UploadedFile
+from app.models.column_mapping import ColumnMapping
 from app.schemas.upload import (
     BatchIngestResponse,
     IngestionJobResponse,
@@ -287,17 +288,20 @@ def list_batch_files(
     return [UploadedFileResponse.model_validate(f) for f in files]
 
 
-@router.delete("/batches/{upload_batch_id}", response_model=UploadBatchResponse)
+@router.delete("/batches/{upload_batch_id}")
 def delete_batch(
     db: DbSession,
     upload_batch_id: UUID,
-) -> UploadBatchResponse:
+) -> dict:
+    """Physically delete a batch and all its data (tickets, raw rows, files).
+
+    Cascade FKs handle the child rows. Raw files on disk are kept.
+    """
     batch = _get_batch_or_404(db, upload_batch_id)
-    batch.status = BATCH_STATUS_DELETED
-    batch.deleted_at = utc_now()
+    batch_name = batch.batch_name
+    db.delete(batch)
     db.commit()
-    db.refresh(batch)
-    return _build_batch_response(db, batch)
+    return {"deleted": True, "batch_name": batch_name, "id": str(upload_batch_id)}
 
 
 @router.post("/batches/{upload_batch_id}/archive", response_model=UploadBatchResponse)
@@ -536,3 +540,85 @@ def get_integrity_report(
             "checks": [check.__dict__ for check in report.checks],
         }
     )
+
+
+@router.get("/batches/{upload_batch_id}/workflow-status")
+def get_batch_workflow_status(
+    db: DbSession,
+    upload_batch_id: UUID,
+) -> dict:
+    """Return the workflow completion status for each step of a batch."""
+    batch = _get_batch_or_404(db, upload_batch_id)
+    ticket_type = batch.ticket_type
+
+    # Step 1: Upload — always done (batch exists)
+    upload_done = True
+
+    # Step 2: Ingest — raw rows exist
+    raw_count = db.scalar(
+        select(func.count(TicketRawRow.id)).where(
+            TicketRawRow.upload_batch_id == upload_batch_id
+        )
+    ) or 0
+    ingest_done = raw_count > 0
+
+    # Step 3: Map Columns — column_mappings rows exist with source_col set
+    mapped_count = db.scalar(
+        select(func.count(ColumnMapping.id)).where(
+            ColumnMapping.ticket_type == ticket_type,
+            ColumnMapping.source_col.is_not(None),
+        )
+    ) or 0
+    total_target = db.scalar(
+        select(func.count(ColumnMapping.id)).where(
+            ColumnMapping.ticket_type == ticket_type,
+        )
+    ) or 0
+    map_done = mapped_count > 0
+
+    # Step 4: Copy to Target — tickets exist for this batch
+    tickets_count = db.scalar(
+        select(func.count(Ticket.id)).where(
+            Ticket.upload_batch_id == upload_batch_id
+        )
+    ) or 0
+    copy_done = tickets_count > 0
+
+    # Step 5: Apply Scope — tickets from this batch have is_in_scope set (not False from default)
+    # We consider it done if any ticket is in-scope (scope has been explicitly applied)
+    in_scope_count = db.scalar(
+        select(func.count(Ticket.id)).where(
+            Ticket.upload_batch_id == upload_batch_id,
+            Ticket.is_in_scope.is_(True),
+        )
+    ) or 0
+    out_scope_explicit = db.scalar(
+        select(func.count(Ticket.id)).where(
+            Ticket.upload_batch_id == upload_batch_id,
+            Ticket.out_of_scope_reason.is_not(None),
+        )
+    ) or 0
+    scope_done = copy_done and (in_scope_count > 0 or out_scope_explicit > 0)
+
+    # Step 6: Enrich — tickets from this batch have application_inventory_id set
+    enriched_count = db.scalar(
+        select(func.count(Ticket.id)).where(
+            Ticket.upload_batch_id == upload_batch_id,
+            Ticket.application_inventory_id.is_not(None),
+        )
+    ) or 0
+    enrich_done = enriched_count > 0
+
+    return {
+        "batch_id": str(upload_batch_id),
+        "batch_name": batch.batch_name,
+        "ticket_type": ticket_type,
+        "steps": {
+            "upload":         {"done": upload_done,  "detail": "1 batch"},
+            "ingest":         {"done": ingest_done,  "detail": f"{raw_count:,} raw rows"},
+            "map_columns":    {"done": map_done,      "detail": f"{mapped_count}/{total_target or '?'} columns mapped" if total_target else f"{mapped_count} mapped"},
+            "copy_to_target": {"done": copy_done,    "detail": f"{tickets_count:,} tickets"},
+            "apply_scope":    {"done": scope_done,   "detail": f"{in_scope_count:,} in-scope"},
+            "enrich":         {"done": enrich_done,  "detail": f"{enriched_count:,} enriched"},
+        },
+    }

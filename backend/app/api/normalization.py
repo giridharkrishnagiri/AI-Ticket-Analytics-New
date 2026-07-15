@@ -10,11 +10,13 @@ from app.models import Project
 from app.schemas.normalization import (
     ApplyScopeRequest,
     ApplyScopeResponse,
+    ClearTicketsRequest,
+    ClearTicketsResponse,
     NormalizeRequest,
     NormalizeResponse,
     NormalizeTypeResult,
 )
-from app.services.normalization import apply_scope_flags, normalize_project
+from app.services.normalization import apply_scope_flags, clear_tickets_by_type, normalize_project
 
 router = APIRouter(prefix="/normalization", tags=["normalization"])
 DbSession = Annotated[Session, Depends(get_db)]
@@ -63,4 +65,27 @@ def apply_scope(request: ApplyScopeRequest, db: DbSession) -> ApplyScopeResponse
         project_id=request.project_id,
         in_scope=counts["in_scope"],
         out_of_scope=counts["out_of_scope"],
+    )
+
+
+@router.delete("/tickets", response_model=ClearTicketsResponse)
+def delete_tickets_by_type(request: ClearTicketsRequest, db: DbSession) -> ClearTicketsResponse:
+    """Delete all normalized tickets of a given type for the project.
+
+    Use when you need to re-upload a replacement file and want a clean slate:
+    1. Delete the old batch from the Batches panel (marks it deleted — normalization skips it).
+    2. Call this endpoint to remove the stale normalized tickets.
+    3. Upload the replacement file, ingest it, then re-normalize.
+    """
+    project = db.get(Project, request.project_id)
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project was not found.")
+    ticket_type = request.ticket_type.strip().upper()
+    if ticket_type not in ALLOWED_TICKET_TYPES:
+        raise HTTPException(status_code=422, detail=f"Unsupported ticket_type: {ticket_type}.")
+    count = clear_tickets_by_type(db, request.project_id, ticket_type)
+    return ClearTicketsResponse(
+        project_id=request.project_id,
+        ticket_type=ticket_type,
+        tickets_deleted=count,
     )

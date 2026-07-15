@@ -12,13 +12,17 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select, text
+from sqlalchemy import delete, func, select, text
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.models import Ticket, TicketRawRow
+from app.models.upload_batch import UploadBatch
 from app.services.mapping import convert_field, default_mapping_for
+from app.services.column_mapping import get_mapping_dict
+
+_BATCH_STATUS_DELETED = "deleted"
 
 NORMALIZE_READ_BATCH_SIZE = 2_000
 _TICKET_COLUMNS = {c.name for c in Ticket.__table__.columns}
@@ -96,9 +100,11 @@ def normalize_ticket_type(db: Session, project_id: UUID, ticket_type: str) -> No
     chunk_size = max(1, get_settings().ams_processing_bulk_chunk_size)
     statement = (
         select(TicketRawRow)
+        .join(UploadBatch, TicketRawRow.upload_batch_id == UploadBatch.id)
         .where(
             TicketRawRow.project_id == project_id,
             TicketRawRow.ticket_type == ticket_type,
+            UploadBatch.status != _BATCH_STATUS_DELETED,
         )
         .order_by(TicketRawRow.uploaded_file_id.asc(), TicketRawRow.row_number.asc())
     )
@@ -199,3 +205,91 @@ def normalize_project(
     results = [normalize_ticket_type(db, project_id, tt) for tt in ticket_types]
     scope_counts = apply_scope_flags(db, project_id)
     return results, scope_counts
+
+
+@dataclass
+class CopyBatchResult:
+    batch_id: UUID
+    ticket_type: str
+    raw_rows: int
+    tickets_copied: int
+    skipped_no_ticket_number: int
+
+
+def copy_batch_to_target(db: Session, project_id: UUID, batch_id: UUID) -> CopyBatchResult:
+    """Copy raw rows from one specific batch into the tickets table.
+
+    Uses the column mapping from the column_mappings DB table (falls back to
+    built-in mapping.py seeds for INCIDENT and SC_TASK).
+    Sets upload_batch_id on every inserted/updated ticket.
+    Does NOT apply scope flags — call apply_scope_flags separately.
+    """
+    batch = db.get(UploadBatch, batch_id)
+    if batch is None:
+        raise ValueError(f"Batch {batch_id} not found")
+    if batch.status == _BATCH_STATUS_DELETED:
+        raise ValueError(f"Batch {batch_id} has been deleted")
+
+    ticket_type = batch.ticket_type
+    mapping = get_mapping_dict(db, ticket_type)
+    if not mapping:
+        raise ValueError(
+            f"No column mapping found for ticket type '{ticket_type}'. "
+            "Configure the mapping before copying to target."
+        )
+
+    chunk_size = max(1, get_settings().ams_processing_bulk_chunk_size)
+    statement = (
+        select(TicketRawRow)
+        .where(
+            TicketRawRow.project_id == project_id,
+            TicketRawRow.upload_batch_id == batch_id,
+        )
+        .order_by(TicketRawRow.row_number.asc())
+    )
+
+    raw_rows = 0
+    tickets_copied = 0
+    skipped = 0
+    pending: list[dict] = []
+
+    for raw_row in db.scalars(statement).yield_per(NORMALIZE_READ_BATCH_SIZE):
+        raw_rows += 1
+        values = build_ticket_values(raw_row, mapping, project_id)
+        if values is None:
+            skipped += 1
+            continue
+        pending.append(values)
+        tickets_copied += 1
+        if len(pending) >= chunk_size:
+            _upsert_chunk(db, pending)
+            db.commit()
+            pending.clear()
+
+    if pending:
+        _upsert_chunk(db, pending)
+        db.commit()
+
+    return CopyBatchResult(
+        batch_id=batch_id,
+        ticket_type=ticket_type,
+        raw_rows=raw_rows,
+        tickets_copied=tickets_copied,
+        skipped_no_ticket_number=skipped,
+    )
+
+
+def clear_tickets_by_type(db: Session, project_id: UUID, ticket_type: str) -> int:
+    """Delete all normalized tickets of the given type for the project.
+
+    Use before re-normalizing after uploading a replacement file, so orphan
+    tickets from the old file are removed rather than left behind.
+    """
+    result = db.execute(
+        delete(Ticket).where(
+            Ticket.project_id == project_id,
+            Ticket.ticket_type == ticket_type,
+        )
+    )
+    db.commit()
+    return result.rowcount if result.rowcount != -1 else 0
